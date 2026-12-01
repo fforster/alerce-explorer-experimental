@@ -13,9 +13,29 @@ from . import alerce_client
 from .survey_config import SC
 
 
+def _format_version(version: Any) -> Any:
+    """Render the multisurvey API's packed integer versions as dotted strings.
+
+    That endpoint reports a version as an integer — 220, 104, 211, 201, 202 —
+    while the classifiers endpoint spells the same models "2.2.0", "1.0.4",
+    "2.1.1", "2.0.1", "2.0.2". Verified identical for all five, so a 3-digit
+    value is unpacked digit-per-component.
+
+    Deliberately narrow: 2-digit and 4+-digit values are ambiguous and
+    unattested, and strings ("2.1.0", "hierarchical_rf_1.1.0") are already in
+    the right form. Anything that isn't exactly three digits is returned
+    verbatim, so an unexpected shape degrades to the raw value rather than to a
+    wrong one.
+    """
+    text = str(version)
+    if len(text) == 3 and text.isdigit():
+        return ".".join(text)
+    return version
+
+
 def _group_key(row: dict[str, Any]) -> str:
     name = row.get("classifier_name") or "?"
-    version = row.get("classifier_version")
+    version = _format_version(row.get("classifier_version"))
     return f"{name} v{version}" if version else name
 
 
@@ -51,6 +71,14 @@ def shape_probability_context(
             key,
             {
                 "key": key,
+                # What the picker DISPLAYS. Always set, and equal to `key`
+                # unless something (today: the legacy merge) needs to annotate
+                # an entry. Kept separate because `key` is the identity the
+                # <option> value and radar.js::findGroup match on, and
+                # `classifier_name` is a real filter value that feeds the
+                # Back-to-results link — neither may carry display text.
+                "label": key,
+                "is_legacy": False,
                 "classifier_name": row.get("classifier_name"),
                 "classifier_version": row.get("classifier_version"),
                 "classes": [],

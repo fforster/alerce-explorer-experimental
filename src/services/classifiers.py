@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import Any
 
 from . import alerce_client
+from .survey_config import SC
 
 # Lower = earlier in the dropdown. Unknown classifiers fall back to 999.
 # The survey's `default_classifier` (in survey_config.py) should appear at
@@ -55,11 +56,16 @@ def tidy_classifiers(raw: Any, survey: str) -> list[dict[str, Any]]:
     """
     rows = raw if isinstance(raw, list) else raw.get("classifiers", [])
     priorities = _PRIORITY.get(survey, {})
+    cfg = SC(survey)
 
     by_name: dict[str, dict[str, Any]] = {}
     for row in rows:
         name = row.get("classifier_name")
         if not name:
+            continue
+        # The multisurvey endpoint returns EVERY survey's classifiers in one
+        # list, so without this the LSST dropdown also offered ZTF's.
+        if not cfg.owns_classifier_row(row):
             continue
         classes = row.get("classes") or []
         version = row.get("classifier_version")

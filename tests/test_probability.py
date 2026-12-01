@@ -92,3 +92,44 @@ def test_rows_missing_class_name_are_dropped():
     ]
     out = shape_probability_context(raw, survey="ztf")
     assert len(out["groups"][0]["classes"]) == 1
+
+
+# --- packed integer versions from the multisurvey API ------------------------
+
+def test_format_version_unpacks_three_digit_integers():
+    """220 -> "2.2.0": verified against the classifiers endpoint for all five."""
+    from src.services.probability import _format_version
+
+    assert _format_version(220) == "2.2.0"
+    assert _format_version(104) == "1.0.4"
+    assert _format_version(202) == "2.0.2"
+    assert _format_version("211") == "2.1.1"
+
+
+def test_format_version_passes_anything_else_through_verbatim():
+    """Ambiguous or already-dotted values degrade to raw, never to a wrong value."""
+    from src.services.probability import _format_version
+
+    assert _format_version("2.1.0") == "2.1.0"
+    assert _format_version("hierarchical_rf_1.1.0") == "hierarchical_rf_1.1.0"
+    assert _format_version(20) == 20
+    assert _format_version(1000) == 1000
+    assert _format_version(None) is None
+
+
+def test_group_key_renders_packed_versions_dotted():
+    ctx = shape_probability_context(
+        [_row("lc_classifier_BHRF_forced_phot", 220, "SNIa", 0.5)], survey="ztf"
+    )
+    assert ctx["groups"][0]["key"] == "lc_classifier_BHRF_forced_phot v2.2.0"
+    # The raw value survives on the group for anything that needs it.
+    assert ctx["groups"][0]["classifier_version"] == 220
+
+
+def test_groups_carry_a_display_label_equal_to_key_by_default():
+    ctx = shape_probability_context(
+        [_row("lc_classifier", "1.0", "SNIa", 0.5)], survey="ztf"
+    )
+    g = ctx["groups"][0]
+    assert g["label"] == g["key"]
+    assert g["is_legacy"] is False

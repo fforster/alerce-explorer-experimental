@@ -7,14 +7,24 @@ Mirrors the SURVEY_CONFIG / SC() pattern from ../ALeRCE_explorer/alerce_explorer
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Any, Callable
 
 
 @dataclass(frozen=True)
 class SurveyConfig:
     name: str
     api_base: str  # trailing slash included
-    classifiers_path: str
+    # Full URL (no placeholders). NOT `api_base + path`: both surveys read their
+    # classifier list from the multisurvey service, while ZTF's `api_base` still
+    # points at the legacy host for `objects_path` / `object_path_template`.
+    classifiers_url_template: str
+    # Which rows of the (unfiltered) multisurvey classifier list belong to this
+    # survey. The endpoint returns every survey's classifiers tagged with
+    # `survey_id`; without this the LSST dropdown lists ZTF's classifiers too.
+    # Several spellings are accepted because `survey_id` appears as an int here
+    # and as a name ("lsst") on the object/probability endpoints. A row that
+    # carries no `survey_id` at all is kept — older recordings predate the field.
+    classifier_survey_ids: tuple[Any, ...]
     objects_path: str
     object_path_template: str  # uses {oid}
     lightcurve_url_template: str  # full URL; uses {oid}
@@ -73,7 +83,22 @@ class SurveyConfig:
     detector_shape: tuple[int, int] | None = None
 
     def classifiers_url(self) -> str:
-        return self.api_base + self.classifiers_path
+        return self.classifiers_url_template
+
+    def owns_classifier_row(self, row: dict[str, Any]) -> bool:
+        """Does this classifier row belong to this survey?
+
+        The multisurvey endpoint is not server-filtered, so an unfiltered list
+        put ZTF's classifiers in the LSST dropdown. A row with no `survey_id`
+        is kept: the key is newer than some recorded fixtures, and dropping
+        those rows would empty the dropdown under replay.
+        """
+        sid = row.get("survey_id")
+        if sid is None:
+            return True
+        if isinstance(sid, str):
+            sid = sid.strip().lower()
+        return sid in self.classifier_survey_ids
 
     def objects_url(self) -> str:
         return self.api_base + self.objects_path
@@ -149,7 +174,12 @@ SURVEY_CONFIG: dict[str, SurveyConfig] = {
     "lsst": SurveyConfig(
         name="lsst",
         api_base="https://api-lsst.alerce.online/",
-        classifiers_path="classifier_api/classifiers",
+        # Both surveys read the SAME multisurvey classifier list; the rows are
+        # separated by `classifier_survey_ids` below, not by the URL.
+        classifiers_url_template=(
+            "https://api-lsst.alerce.online/classifier_api/classifiers"
+        ),
+        classifier_survey_ids=(1, "1", "lsst"),
         objects_path="object_api/list_objects",
         object_path_template="object_api/object?survey_id=lsst&oid={oid}",
         lightcurve_url_template=(
@@ -192,7 +222,19 @@ SURVEY_CONFIG: dict[str, SurveyConfig] = {
     "ztf": SurveyConfig(
         name="ztf",
         api_base="https://api.alerce.online/ztf/v1/",
-        classifiers_path="classifiers",
+        # NOTE: ZTF object SEARCH still runs against the legacy `/objects`
+        # endpoint (api_base) while this dropdown is built from the new
+        # multisurvey list. Safe today only because every new-DB ZTF
+        # classifier name also exists in the legacy DB. The day ALeRCE ships
+        # a new-DB-only ZTF classifier, the dropdown will offer a name the
+        # search silently returns zero rows for. Not legacy residue — this
+        # outlives the "include legacy" toggle.
+        # Both surveys read the SAME multisurvey classifier list; the rows are
+        # separated by `classifier_survey_ids` below, not by the URL.
+        classifiers_url_template=(
+            "https://api-lsst.alerce.online/classifier_api/classifiers"
+        ),
+        classifier_survey_ids=(0, "0", "ztf"),
         objects_path="objects",
         object_path_template="objects/{oid}",
         lightcurve_url_template="https://api.alerce.online/ztf/v1/objects/{oid}/lightcurve",
@@ -206,7 +248,10 @@ SURVEY_CONFIG: dict[str, SurveyConfig] = {
             "template": "template",
             "difference": "difference",
         },
-        prob_url_template="https://api.alerce.online/ztf/v1/objects/{oid}/probabilities",
+        prob_url_template=(
+            "https://api-lsst.alerce.online/probability_api/probability"
+            "?survey_id=ztf&oid={oid}"
+        ),
         features_url_template="https://api.alerce.online/ztf/v1/objects/{oid}/features",
         bands=("g", "r", "i"),
         default_classifier="lc_classifier_BHRF_forced_phot",

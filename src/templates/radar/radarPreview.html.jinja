@@ -30,7 +30,7 @@
           <option
             value="{{ g.key }}"
             {% if g.key == ctx.default_key %}selected{% endif %}
-          >{{ g.key }}</option>
+          >{{ g.label or g.key }}</option>
         {% endfor %}
       </select>
     {% endif %}

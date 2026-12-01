@@ -77,3 +77,41 @@ def test_fp_url_builders():
 def test_extinction_coefficients_match_fitzpatrick():
     assert SC("lsst").extinction_r["r"] == pytest.approx(2.273)
     assert SC("ztf").extinction_r["g"] == pytest.approx(3.237)
+
+
+def test_both_surveys_share_the_multisurvey_classifier_list():
+    """ZTF's classifier list is NOT api_base + path — api_base is still legacy."""
+    assert SC("ztf").classifiers_url() == SC("lsst").classifiers_url()
+    assert "api-lsst.alerce.online" in SC("ztf").classifiers_url()
+    # The legacy host must still back ZTF object search.
+    assert SC("ztf").objects_url().startswith("https://api.alerce.online/ztf/v1/")
+
+
+def test_ztf_probabilities_come_from_the_multisurvey_db():
+    """The ZTF19abluyxo bug: the legacy DB has no BHRF row for old objects."""
+    url = SC("ztf").prob_url("ZTF19abluyxo")
+    assert url == (
+        "https://api-lsst.alerce.online/probability_api/probability"
+        "?survey_id=ztf&oid=ZTF19abluyxo"
+    )
+
+
+def test_owns_classifier_row_separates_the_shared_list():
+    ztf, lsst = SC("ztf"), SC("lsst")
+    bhrf = {"classifier_name": "lc_classifier_BHRF_forced_phot", "survey_id": 0}
+    rubin = {"classifier_name": "stamp_classifier_rubin_beta", "survey_id": 1}
+    assert ztf.owns_classifier_row(bhrf) and not lsst.owns_classifier_row(bhrf)
+    assert lsst.owns_classifier_row(rubin) and not ztf.owns_classifier_row(rubin)
+
+
+def test_owns_classifier_row_accepts_string_and_name_forms():
+    assert SC("lsst").owns_classifier_row({"survey_id": "1"})
+    assert SC("lsst").owns_classifier_row({"survey_id": "LSST"})
+    assert SC("ztf").owns_classifier_row({"survey_id": "ztf"})
+    assert not SC("ztf").owns_classifier_row({"survey_id": "lsst"})
+
+
+def test_owns_classifier_row_keeps_rows_without_survey_id():
+    """Older recordings predate `survey_id`; dropping them empties the dropdown."""
+    for survey in ("ztf", "lsst"):
+        assert SC(survey).owns_classifier_row({"classifier_name": "x"})
