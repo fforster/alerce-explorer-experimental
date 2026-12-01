@@ -189,6 +189,7 @@ def _share_url(
     radius: float | None = None,
     oids: str | None = None,
     page: int | None = None,
+    include_legacy: bool = False,  # LEGACY-DB
 ) -> str:
     """Build the shareable `/?...` URL from the pieces that make up the view.
 
@@ -251,6 +252,15 @@ def _share_url(
         params.append(("page", str(page)))
     if identifier:
         params.append(("identifier", identifier))
+    # LEGACY-DB BEGIN. A display option, not a filter — it never changes
+    # which objects match. It rides the URL anyway so a shared link reproduces
+    # what the sender saw, and so a deep link straight to a detail view renders
+    # the radar with it already applied (no sidebar/panel load race). On
+    # removal the param simply stops being declared; FastAPI ignores unknown
+    # params, so an old link degrades to the default view.
+    if include_legacy:
+        params.append(("include_legacy", "1"))
+    # LEGACY-DB END
     # safe="," keeps the OID-list separators literal (`oid=123,456,789`) instead
     # of percent-encoding them to `%2C`, matching the production explorer's URL.
     return "/" if not params else f"/?{urlencode(params, safe=',')}"
@@ -309,6 +319,7 @@ async def index(
     radius: float | None = None,
     oids: str | None = None,
     page: int | None = None,
+    include_legacy: bool = False,  # LEGACY-DB
 ) -> HTMLResponse:
     # Query params hydrate the initial view: `?oid=…` jumps straight to the
     # detail, filter params (`classifier`, `class_name`, `probability`,
@@ -358,6 +369,7 @@ async def index(
             "initial_radius": radius,
             "initial_oids": oids,
             "initial_page": page,
+            "initial_include_legacy": include_legacy,  # LEGACY-DB
         },
     )
 
@@ -380,10 +392,14 @@ async def search_form(
     dec: float | None = None,
     radius: float | None = None,
     oids: str | None = None,
+    include_legacy: bool = False,  # LEGACY-DB
 ) -> HTMLResponse:
     _validate_survey(survey)
     try:
-        tidy = await classifiers_service.get_tidy_classifiers(survey)
+        tidy = await classifiers_service.get_tidy_classifiers(
+            survey,
+            include_legacy=include_legacy,  # LEGACY-DB
+        )
     except Exception as e:  # upstream API unreachable
         log.warning("classifier fetch failed for %s: %s", survey, e)
         tidy = []
@@ -423,6 +439,12 @@ async def search_form(
             "selected_dec": dec,
             "selected_radius": radius,
             "selected_oids": oids,
+            # LEGACY-DB BEGIN. `has_legacy_db` keeps the survey branch in
+            # the config rather than the template, so the checkbox simply
+            # doesn't exist for a survey that never had a legacy database.
+            "has_legacy_db": SC(survey).has_legacy_db(),
+            "include_legacy": include_legacy,
+            # LEGACY-DB END
         },
     )
 
@@ -459,6 +481,7 @@ async def list_objects(
     oids: str | None = None,
     page: int = 1,
     page_size: int = object_list_service.DEFAULT_PAGE_SIZE,
+    include_legacy: bool = False,  # LEGACY-DB
 ) -> HTMLResponse:
     if not survey:
         empty = {
@@ -537,6 +560,7 @@ async def list_objects(
             # table template reads `objects_list.current_page` for pagination,
             # so there's no collision.
             "page": page,
+            "include_legacy": include_legacy,  # LEGACY-DB
         },
     )
     # HX-Push-Url updates the browser address bar to a shareable `/?…` form
@@ -558,6 +582,7 @@ async def list_objects(
         radius=radius,
         oids=oids,
         page=page,
+        include_legacy=include_legacy,  # LEGACY-DB
     )
     return resp
 
@@ -612,6 +637,7 @@ async def detail(
     radius: float | None = None,
     oids: str | None = None,
     page: int | None = None,
+    include_legacy: bool = False,  # LEGACY-DB
 ) -> HTMLResponse:
     _validate_survey(survey_id)
     # Filter params are passthrough: the detail route doesn't use them, but
@@ -625,11 +651,13 @@ async def detail(
             "survey_id": survey_id,
             "classifier": classifier,
             "identifier": identifier,
+            "include_legacy": include_legacy,  # LEGACY-DB
         },
     )
     resp.headers["HX-Push-Url"] = _share_url(
         survey=survey_id,
         oid=oid,
+        include_legacy=include_legacy,  # LEGACY-DB
         classifier=classifier,
         classifier_version=classifier_version,
         identifier=identifier,
@@ -919,11 +947,15 @@ async def probability(
     oid: str,
     survey_id: str,
     classifier: str | None = None,
+    include_legacy: bool = False,  # LEGACY-DB
 ) -> HTMLResponse:
     _validate_survey(survey_id)
     try:
         ctx = await probability_service.get_probability_context(
-            survey=survey_id, oid=oid, classifier=classifier
+            survey=survey_id,
+            oid=oid,
+            classifier=classifier,
+            include_legacy=include_legacy,  # LEGACY-DB
         )
     except Exception as e:
         log.exception("probability failed")

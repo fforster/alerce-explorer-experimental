@@ -9,6 +9,35 @@ function _val(id) {
 }
 
 // Collect current filter-form state.
+// LEGACY-DB BEGIN (delete through LEGACY-DB END).
+// The live checkbox wins when it exists; `data-include-legacy` is the
+// server-rendered fallback for a deep link whose sidebar hasn't loaded yet.
+// Reads `.checked`, NOT `_val()` — a checkbox's `.value` is "on" either way.
+function send_legacy_flag(el) {
+  const box = document.getElementById("include-legacy");
+  let on;
+  if (box) {
+    on = box.checked;
+    // Remember it: the checkbox only exists on a survey that HAS a legacy DB,
+    // so switching to LSST and back would otherwise drop the flag silently —
+    // there is nothing for hx-include to serialize while LSST is showing.
+    try {
+      sessionStorage.setItem("explorer.include_legacy", on ? "1" : "0");
+    } catch {}
+  } else if (el?.dataset?.includeLegacy != null) {
+    // Deep link whose sidebar hasn't rendered yet: trust the server's seed.
+    on = el.dataset.includeLegacy === "1";
+  } else {
+    try {
+      on = sessionStorage.getItem("explorer.include_legacy") === "1";
+    } catch {
+      on = false;
+    }
+  }
+  return on ? { include_legacy: 1 } : {};
+}
+// LEGACY-DB END
+
 function send_form_Data() {
   const form = document.getElementById("form-search");
   const survey = form?.dataset?.survey ?? "lsst";
@@ -46,7 +75,7 @@ function send_form_Data() {
     }
   }
 
-  const payload = { survey };
+  const payload = { survey, ...send_legacy_flag() };  // LEGACY-DB
   if (classifier) payload.classifier = classifier;
   if (className) payload.class_name = className;
   if (resolvedVersion) payload.classifier_version = resolvedVersion;
@@ -134,6 +163,7 @@ function send_classes_data() {
   return { classifier_classes: classes };
 }
 
+window.send_legacy_flag = send_legacy_flag;  // LEGACY-DB
 window.send_form_Data = send_form_Data;
 window.send_pagination_data = send_pagination_data;
 window.send_order_data = send_order_data;

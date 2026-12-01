@@ -41,7 +41,7 @@ def _offline_xmatch(monkeypatch):
 
 @pytest.fixture
 def stub_services(monkeypatch):
-    async def fake_classifiers(survey):
+    async def fake_classifiers(survey, **kwargs):
         return [{"classifier_name": "lc_classifier_top",
                  "formatted_name": "lc classifier top",
                  "classes": ["SN", "AGN"],
@@ -2077,7 +2077,7 @@ def test_aladin_upstream_error(client, monkeypatch):
 
 
 def test_probability_renders_canvas_and_picker(client, monkeypatch):
-    async def fake_prob(*, survey, oid, classifier=None):
+    async def fake_prob(*, survey, oid, classifier=None, **kwargs):
         return {
             "groups": [
                 {
@@ -2117,7 +2117,7 @@ def test_probability_renders_canvas_and_picker(client, monkeypatch):
 
 
 def test_probability_empty_shows_message(client, monkeypatch):
-    async def fake_prob(*, survey, oid, classifier=None):
+    async def fake_prob(*, survey, oid, classifier=None, **kwargs):
         return {"groups": [], "default_key": None}
 
     monkeypatch.setattr(
@@ -2136,7 +2136,7 @@ def test_probability_rejects_unknown_survey(client):
 
 
 def test_probability_upstream_error(client, monkeypatch):
-    async def fake_prob(*, survey, oid, classifier=None):
+    async def fake_prob(*, survey, oid, classifier=None, **kwargs):
         raise RuntimeError("probability api down")
 
     monkeypatch.setattr(
@@ -2180,3 +2180,94 @@ def test_classes_select_renders_options(client):
     assert r.status_code == 200
     assert '<option value="SN">SN</option>' in r.text
     assert '<option value="AGN">AGN</option>' in r.text
+
+
+# --- LEGACY-DB: delete this block with services/legacy_classifiers.py --------
+
+
+def _legacy_checkbox(html):
+    """The parsed <input id="include-legacy"> tag, or None."""
+    from html.parser import HTMLParser
+
+    class Find(HTMLParser):
+        tag = None
+
+        def handle_starttag(self, name, attrs):
+            d = dict(attrs)
+            if d.get("id") == "include-legacy":
+                self.tag = d
+
+    p = Find()
+    p.feed(html)
+    return p.tag
+
+
+def test_search_form_renders_legacy_checkbox_for_ztf(client):
+    r = client.get("/htmx/search_objects/?survey=ztf")
+    assert r.status_code == 200
+    tag = _legacy_checkbox(r.text)
+    assert tag is not None and tag["type"] == "checkbox"
+    assert "checked" not in tag
+    assert "Include legacy" in r.text
+
+
+def test_search_form_checks_the_box_when_the_flag_is_set(client):
+    r = client.get("/htmx/search_objects/?survey=ztf&include_legacy=1")
+    tag = _legacy_checkbox(r.text)
+    assert tag is not None
+    # Parsed as its own attribute — not glued to the next one.
+    assert "checked" in tag
+    assert tag.get("hx-get", "").endswith("/htmx/search_objects/")
+
+
+def test_search_form_hides_legacy_checkbox_for_lsst(client):
+    """LSST never had a legacy DB, so the control must not exist at all."""
+    r = client.get("/htmx/search_objects/?survey=lsst")
+    assert r.status_code == 200
+    assert _legacy_checkbox(r.text) is None
+
+
+def test_survey_buttons_carry_the_flag_across_a_switch(client):
+    """Via hx-vals, not a baked-in URL: the helper reads the live checkbox and
+    falls back to sessionStorage, so ZTF -> LSST -> ZTF keeps the flag even
+    though LSST renders no checkbox for hx-include to serialize. It is also
+    one standalone attribute line, which deletes cleanly at retirement."""
+    r = client.get("/htmx/search_objects/?survey=ztf&include_legacy=1")
+    buttons = [b for b in r.text.split("<button") if "data-survey-value" in b]
+    assert len(buttons) == 2
+    for b in buttons:
+        assert "send_legacy_flag()" in b
+    tag = _legacy_checkbox(r.text)
+    assert tag["name"] == "include_legacy" and tag["value"] == "1"
+
+
+def test_probability_route_forwards_the_flag(client, monkeypatch):
+    seen = {}
+
+    async def fake_prob(*, survey, oid, classifier=None, include_legacy=False):
+        seen["include_legacy"] = include_legacy
+        return {"groups": [], "default_key": None}
+
+    monkeypatch.setattr(
+        "src.routes.htmx.probability_service.get_probability_context", fake_prob
+    )
+    client.get("/htmx/probability?oid=ZTF21abc&survey_id=ztf")
+    assert seen["include_legacy"] is False
+    client.get("/htmx/probability?oid=ZTF21abc&survey_id=ztf&include_legacy=1")
+    assert seen["include_legacy"] is True
+
+
+def test_detail_seeds_the_radar_and_echoes_the_flag_into_the_url(client):
+    r = client.get("/htmx/detail?oid=ZTF21abc&survey_id=ztf&include_legacy=1")
+    assert r.status_code == 200
+    # Seeded for the deep link whose sidebar checkbox hasn't rendered yet...
+    assert 'data-include-legacy="1"' in r.text
+    # ...but not baked into the hx-get, which would go stale on a toggle.
+    assert "/htmx/probability?oid=ZTF21abc&survey_id=ztf&include_legacy" not in r.text
+    assert "include_legacy=1" in r.headers["HX-Push-Url"]
+
+
+def test_detail_without_the_flag_seeds_zero(client):
+    r = client.get("/htmx/detail?oid=ZTF21abc&survey_id=ztf")
+    assert 'data-include-legacy="0"' in r.text
+    assert "include_legacy" not in r.headers["HX-Push-Url"]

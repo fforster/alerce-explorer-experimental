@@ -10,13 +10,40 @@ from __future__ import annotations
 from typing import Any
 
 from . import alerce_client
-from .survey_config import SC
+from . import legacy_classifiers  # LEGACY-DB
+from .survey_config import SC, is_hidden_classifier
+
+
+def _format_version(version: Any) -> Any:
+    """Render the multisurvey API's packed integer versions as dotted strings.
+
+    That endpoint reports a version as an integer — 220, 104, 211, 201, 202 —
+    while the classifiers endpoint spells the same models "2.2.0", "1.0.4",
+    "2.1.1", "2.0.1", "2.0.2". Verified identical for all five, so a 3-digit
+    value is unpacked digit-per-component.
+
+    Deliberately narrow: 2-digit and 4+-digit values are ambiguous and
+    unattested, and strings ("2.1.0", "hierarchical_rf_1.1.0") are already in
+    the right form. Anything that isn't exactly three digits is returned
+    verbatim, so an unexpected shape degrades to the raw value rather than to a
+    wrong one.
+    """
+    text = str(version)
+    if len(text) == 3 and text.isdigit():
+        return ".".join(text)
+    return version
 
 
 def _group_key(row: dict[str, Any]) -> str:
     name = row.get("classifier_name") or "?"
-    version = row.get("classifier_version")
-    return f"{name} v{version}" if version else name
+    version = _format_version(row.get("classifier_version"))
+    if not version:
+        return name
+    # The "v" prefix only makes sense for a bare number. Some versions are
+    # self-describing strings ("hierarchical_rf_1.1.0", "stamp_classifier_1.0.0")
+    # and "vhierarchical_rf_1.1.0" reads like a typo.
+    text = str(version)
+    return f"{name} v{text}" if text[:1].isdigit() else f"{name} {text}"
 
 
 def shape_probability_context(
@@ -46,11 +73,21 @@ def shape_probability_context(
     for row in rows:
         if not row.get("class_name"):
             continue
+        if is_hidden_classifier(row.get("classifier_name")):
+            continue
         key = _group_key(row)
         group = by_key.setdefault(
             key,
             {
                 "key": key,
+                # What the picker DISPLAYS. Always set, and equal to `key`
+                # unless something (today: the legacy merge) needs to annotate
+                # an entry. Kept separate because `key` is the identity the
+                # <option> value and radar.js::findGroup match on, and
+                # `classifier_name` is a real filter value that feeds the
+                # Back-to-results link — neither may carry display text.
+                "label": key,
+                "is_legacy": False,
                 "classifier_name": row.get("classifier_name"),
                 "classifier_version": row.get("classifier_version"),
                 "classes": [],
@@ -96,8 +133,23 @@ def shape_probability_context(
 
 
 async def get_probability_context(
-    *, survey: str, oid: str, classifier: str | None = None
+    *,
+    survey: str,
+    oid: str,
+    classifier: str | None = None,
+    include_legacy: bool = False,  # LEGACY-DB
 ) -> dict[str, Any]:
     cfg = SC(survey)
     raw = await alerce_client._get(cfg.prob_url(oid))
-    return shape_probability_context(raw, survey=survey, classifier=classifier)
+    ctx = shape_probability_context(raw, survey=survey, classifier=classifier)
+    # LEGACY-DB BEGIN (delete through LEGACY-DB END; nothing to put back)
+    ctx = await legacy_classifiers.merge_probability_context_into(
+        ctx,
+        survey=survey,
+        oid=oid,
+        classifier=classifier,
+        enabled=include_legacy,
+        shape=shape_probability_context,
+    )
+    # LEGACY-DB END
+    return ctx

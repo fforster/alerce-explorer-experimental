@@ -59,3 +59,38 @@ def test_tidy_formats_display_name():
     raw = [{"classifier_name": "lc_classifier_top", "classes": []}]
     out = tidy_classifiers(raw, "lsst")
     assert out[0]["formatted_name"] == "lc classifier top"
+
+
+def test_tidy_filters_the_shared_list_by_survey():
+    """The multisurvey endpoint is not server-filtered; both surveys' rows arrive."""
+    raw = [
+        {"classifier_name": "stamp_classifier_rubin_beta", "classes": [], "survey_id": 1},
+        {"classifier_name": "lc_classifier_BHRF_forced_phot", "classes": [], "survey_id": 0},
+    ]
+    assert [e["classifier_name"] for e in tidy_classifiers(raw, "lsst")] == [
+        "stamp_classifier_rubin_beta"
+    ]
+    assert [e["classifier_name"] for e in tidy_classifiers(raw, "ztf")] == [
+        "lc_classifier_BHRF_forced_phot"
+    ]
+
+
+def test_tidy_keeps_rows_without_survey_id():
+    """The legacy payload carries no `survey_id`, and legacy entries are tidied
+    by this same function — a strict filter would drop all of them."""
+    raw = [{"classifier_name": "stamp_classifier_rubin_beta", "classes": ["SN"]}]
+    assert len(tidy_classifiers(raw, "lsst")) == 1
+
+
+def test_branch_classifiers_are_kept_out_of_the_search_dropdown():
+    raw = [
+        {"classifier_name": "lc_classifier_BHRF_forced_phot", "classes": ["SNIa"]},
+        {"classifier_name": "lc_classifier_BHRF_forced_phot_top", "classes": ["Transient"]},
+        {"classifier_name": "lc_classifier_BHRF_forced_phot_transient", "classes": ["SNIa"]},
+        {"classifier_name": "lc_classifier_periodic", "classes": ["RRLab"]},
+        {"classifier_name": "lc_classifier_stochastic", "classes": ["QSO"]},
+    ]
+    assert [e["classifier_name"] for e in tidy_classifiers(raw, "ztf")] == [
+        "lc_classifier_BHRF_forced_phot",
+        "lc_classifier_BHRF_forced_phot_top",
+    ]

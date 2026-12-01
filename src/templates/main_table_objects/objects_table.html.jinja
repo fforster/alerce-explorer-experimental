@@ -22,6 +22,7 @@
   {%- if ra is not none and dec is not none %}&ra={{ ra }}&dec={{ dec }}{% if radius is not none %}&radius={{ radius }}{% endif %}{% endif %}
   {%- if oids %}&oids={{ oids|urlencode }}{% endif %}
   {%- if page and page > 1 %}&page={{ page }}{% endif %}
+  {%- if include_legacy %}&include_legacy=1{% endif %}  {#- LEGACY-DB #}
 {%- endset %}
 <style>
   /*

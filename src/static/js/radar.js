@@ -36,7 +36,7 @@
       labels,
       datasets: [
         {
-          label: group.key,
+          label: group.label || group.key,
           data: values,
           backgroundColor: FILL_COLOR,
           borderColor: NORMAL_COLOR,
