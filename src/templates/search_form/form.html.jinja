@@ -89,7 +89,8 @@
         data-survey-value="lsst"
         class="tw-px-3 tw-py-0.5 tw-text-xs tw-rounded tw-cursor-pointer
           {% if survey == 'lsst' %}tw-bg-accent tw-text-bg-primary{% else %}tw-border tw-border-border tw-text-text-secondary{% endif %}"
-        hx-get="{{ API_URL }}/htmx/search_objects/?survey=lsst{% if include_legacy %}&include_legacy=1{% endif %}"  {# LEGACY-DB #}
+        hx-get="{{ API_URL }}/htmx/search_objects/?survey=lsst"
+        hx-include="#include-legacy"  {# LEGACY-DB: keeps the flag across a survey switch #}
         hx-target="#search-form-slot"
         hx-swap="innerHTML"
       >LSST</button>
@@ -98,7 +99,8 @@
         data-survey-value="ztf"
         class="tw-px-3 tw-py-0.5 tw-text-xs tw-rounded tw-cursor-pointer
           {% if survey == 'ztf' %}tw-bg-accent tw-text-bg-primary{% else %}tw-border tw-border-border tw-text-text-secondary{% endif %}"
-        hx-get="{{ API_URL }}/htmx/search_objects/?survey=ztf{% if include_legacy %}&include_legacy=1{% endif %}"  {# LEGACY-DB #}
+        hx-get="{{ API_URL }}/htmx/search_objects/?survey=ztf"
+        hx-include="#include-legacy"  {# LEGACY-DB: keeps the flag across a survey switch #}
         hx-target="#search-form-slot"
         hx-swap="innerHTML"
       >ZTF</button>
@@ -116,6 +118,8 @@
         <input
           type="checkbox"
           id="include-legacy"
+          name="include_legacy"
+          value="1"
           {% if include_legacy %}checked{% endif %}
           {# survey + every other filter comes from send_form_Data below, so
              naming it here too would just send the param twice. #}

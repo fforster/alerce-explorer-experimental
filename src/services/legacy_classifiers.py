@@ -30,9 +30,9 @@ empty when you are done:
      `has_legacy_db`/`include_legacy` from the template contexts.
   6. templates/index.html.jinja + main_table_objects/objects_table.html.jinja
      — one `filter_qs` line each.
-  7. templates/search_form/form.html.jinja — the `{% if has_legacy_db %}`
-     checkbox block, its <style> rule, and the two
-     `{% if include_legacy %}` in the survey buttons' hx-get URLs.
+  7. templates/search_form/form.html.jinja — the checkbox block, its <style>
+     rule, and the `hx-include="#include-legacy"` line on each survey button
+     (all delimited or marked; the button hx-get URLs stay as they are).
   8. templates/object_detail/container.html.jinja — the `include_legacy`
      query param and the `legacy:changed from:body` trigger token.
   9. static/js/helpers.js — the include_legacy line in send_form_Data.

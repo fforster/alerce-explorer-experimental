@@ -2228,9 +2228,16 @@ def test_search_form_hides_legacy_checkbox_for_lsst(client):
 
 
 def test_survey_buttons_carry_the_flag_across_a_switch(client):
+    """Via hx-include, not a baked-in URL: the checkbox is name/value-bearing
+    so htmx serializes include_legacy=1 only while it is checked, and the
+    attribute is one standalone line that deletes cleanly at retirement."""
     r = client.get("/htmx/search_objects/?survey=ztf&include_legacy=1")
-    assert "/htmx/search_objects/?survey=lsst&include_legacy=1" in r.text
-    assert "/htmx/search_objects/?survey=ztf&include_legacy=1" in r.text
+    buttons = [b for b in r.text.split("<button") if "data-survey-value" in b]
+    assert len(buttons) == 2
+    for b in buttons:
+        assert 'hx-include="#include-legacy"' in b
+    tag = _legacy_checkbox(r.text)
+    assert tag["name"] == "include_legacy" and tag["value"] == "1"
 
 
 def test_probability_route_forwards_the_flag(client, monkeypatch):
