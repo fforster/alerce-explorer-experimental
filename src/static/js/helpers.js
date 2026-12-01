@@ -9,7 +9,7 @@ function _val(id) {
 }
 
 // Collect current filter-form state.
-// LEGACY-DB (delete with services/legacy_classifiers.py).
+// LEGACY-DB BEGIN (delete through LEGACY-DB END).
 // The live checkbox wins when it exists; `data-include-legacy` is the
 // server-rendered fallback for a deep link whose sidebar hasn't loaded yet.
 // Reads `.checked`, NOT `_val()` — a checkbox's `.value` is "on" either way.
@@ -18,6 +18,7 @@ function send_legacy_flag(el) {
   const on = box ? box.checked : el?.dataset?.includeLegacy === "1";
   return on ? { include_legacy: 1 } : {};
 }
+// LEGACY-DB END
 
 function send_form_Data() {
   const form = document.getElementById("form-search");

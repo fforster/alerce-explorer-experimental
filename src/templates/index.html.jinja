@@ -184,7 +184,7 @@
       {#- LEGACY-DB: display option, not a filter — deliberately NOT added to
           the `elif` below, so `/?include_legacy=1` alone must not pre-run a
           listing. #}
-      {%- if initial_include_legacy %}&include_legacy=1{% endif %}
+      {%- if initial_include_legacy %}&include_legacy=1{% endif %}{# LEGACY-DB #}
     {%- endset %}
 
     <aside id="search-panel" class="tw-w-80 tw-flex-shrink-0 tw-bg-bg-secondary tw-border-r tw-border-border tw-overflow-y-auto">

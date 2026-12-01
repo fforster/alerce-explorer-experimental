@@ -258,8 +258,8 @@ def _share_url(
     # radar with it already applied (no sidebar/panel load race). On removal
     # the param simply stops being declared; FastAPI ignores unknown params,
     # so an old link degrades to the default view.
-    if include_legacy:
-        params.append(("include_legacy", "1"))
+    if include_legacy:  # LEGACY-DB
+        params.append(("include_legacy", "1"))  # LEGACY-DB
     # safe="," keeps the OID-list separators literal (`oid=123,456,789`) instead
     # of percent-encoding them to `%2C`, matching the production explorer's URL.
     return "/" if not params else f"/?{urlencode(params, safe=',')}"
@@ -440,8 +440,8 @@ async def search_form(
             # LEGACY-DB: `has_legacy_db` keeps the survey branch in the config
             # rather than the template, so the checkbox simply doesn't exist
             # for a survey that never had a legacy database.
-            "has_legacy_db": SC(survey).has_legacy_db(),
-            "include_legacy": include_legacy,
+            "has_legacy_db": SC(survey).has_legacy_db(),  # LEGACY-DB
+            "include_legacy": include_legacy,  # LEGACY-DB
         },
     )
 

@@ -139,6 +139,48 @@ async def fetch_classifier_rows(*, survey: str, enabled: bool) -> list[Any] | No
     return raw if isinstance(raw, list) else None
 
 
+# --- the two call-site entry points -----------------------------------------
+#
+# Each is a single statement at the call site that takes the already-built
+# result and returns it enriched, so retirement is a pure block deletion with
+# nothing to put back. That is deliberately preferred over gathering the two
+# fetches concurrently: the legacy fetch now runs after the primary one, which
+# costs latency only on the opted-in path, in exchange for a removal that
+# cannot be got wrong.
+
+
+async def merge_probability_context_into(
+    ctx: dict[str, Any],
+    *,
+    survey: str,
+    oid: str,
+    classifier: str | None,
+    enabled: bool,
+    shape: Callable[..., dict[str, Any]],
+) -> dict[str, Any]:
+    """Fetch and fold the legacy radar groups into `ctx`; a no-op when off."""
+    rows = await fetch_probability_rows(survey=survey, oid=oid, enabled=enabled)
+    if not rows:
+        return ctx
+    return merge_probability_context(
+        ctx, rows, survey=survey, classifier=classifier, shape=shape
+    )
+
+
+async def append_legacy_classifiers(
+    entries: list[dict[str, Any]],
+    *,
+    survey: str,
+    enabled: bool,
+    tidy: Callable[[Any, str], list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """Fetch and append the legacy dropdown entries; a no-op when off."""
+    rows = await fetch_classifier_rows(survey=survey, enabled=enabled)
+    if not rows:
+        return entries
+    return append_legacy_only(entries, rows, survey=survey, tidy=tidy)
+
+
 # --- merging ----------------------------------------------------------------
 
 

@@ -33,9 +33,10 @@
       search-button and mobile-sticky <style> blocks further down. Colors
       mirror the Tailwind theme tokens (bg/border/text/accent).
     */
-    /* LEGACY-DB: delete with the "Include legacy" checkbox above. */
+    /* LEGACY-DB BEGIN — goes with the checkbox. */
     .legacy-toggle { display: inline-flex; align-items: center; gap: 4px; margin-top: 6px; cursor: pointer; }
     .legacy-toggle input { width: 12px; height: 12px; margin: 0; accent-color: #1976d2; cursor: pointer; }
+    /* LEGACY-DB END */
     .filter-tip { position: relative; display: inline-flex; align-items: center; color: #6e6e6e; cursor: help; outline: none; }
     .filter-tip:hover, .filter-tip:focus-visible { color: #1976d2; }
     /*
@@ -102,8 +103,8 @@
         hx-swap="innerHTML"
       >ZTF</button>
     </div>
-    {#
-      LEGACY-DB (delete with services/legacy_classifiers.py).
+    {# LEGACY-DB BEGIN (delete through LEGACY-DB END)
+      Goes with services/legacy_classifiers.py.
       Rendered only for a survey that HAS a legacy database — `has_legacy_db`
       comes from SURVEY_CONFIG, so there is no survey branch here and the
       control simply doesn't exist for LSST.
@@ -134,6 +135,7 @@
         {{ tip("Also read ALeRCE's older classifier database (ZTF only). Its entries are marked “(legacy)” and listed last; the current models always take precedence and are never replaced. These models are being retired, so this is a transitional option.") }}
       </label>
     {% endif %}
+    {# LEGACY-DB END #}
   </div>
 
   <div>

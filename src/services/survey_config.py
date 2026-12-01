@@ -84,13 +84,14 @@ class SurveyConfig:
     stamp_full_size: int | None = None
     detector_shape: tuple[int, int] | None = None
 
-    # LEGACY-DB (delete with services/legacy_classifiers.py) — the
+    # LEGACY-DB BEGIN (delete through LEGACY-DB END) — the
     # pre-multisurvey ZTF classifier/probability database, read only when the
     # "Include legacy" checkbox is ticked. ZTF-only: LSST never had one, and
     # leaving these None is what makes the flag a no-op there with no survey
     # branch anywhere. See legacy_classifiers.py for the removal checklist.
     legacy_prob_url_template: str | None = None
     legacy_classifiers_url: str | None = None
+    # LEGACY-DB END
 
     def classifiers_url(self) -> str:
         return self.classifiers_url_template
@@ -132,7 +133,7 @@ class SurveyConfig:
     def prob_url(self, oid: str) -> str:
         return self.prob_url_template.format(oid=oid)
 
-    # LEGACY-DB
+    # LEGACY-DB BEGIN (delete through LEGACY-DB END)
     def legacy_prob_url(self, oid: str) -> str | None:
         if not self.legacy_prob_url_template:
             return None
@@ -141,6 +142,7 @@ class SurveyConfig:
     # LEGACY-DB
     def has_legacy_db(self) -> bool:
         return self.legacy_prob_url_template is not None
+    # LEGACY-DB END
 
     def features_url(self, oid: str) -> str | None:
         if not self.features_url_template:
@@ -282,12 +284,13 @@ SURVEY_CONFIG: dict[str, SurveyConfig] = {
         # ZTF cutouts are 63x63 px carved out of a 3072x3080 CCD *quadrant*
         # (each 6144x6160 CCD is read out as four quadrants). An alert closer
         # than 31 px to a quadrant edge yields a clipped, off-centre cutout.
-        # LEGACY-DB
+        # LEGACY-DB BEGIN (delete through LEGACY-DB END)
         legacy_prob_url_template=(
             "https://api.alerce.online/ztf/v1/objects/{oid}/probabilities"
         ),
         # LEGACY-DB
         legacy_classifiers_url="https://api.alerce.online/ztf/v1/classifiers",
+        # LEGACY-DB END
         stamp_full_size=63,
         detector_shape=(3072, 3080),
     ),

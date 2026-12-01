@@ -7,7 +7,6 @@ we group here and let the template embed the whole payload as JSON.
 """
 from __future__ import annotations
 
-import asyncio
 from typing import Any
 
 from . import alerce_client
@@ -139,24 +138,16 @@ async def get_probability_context(
     include_legacy: bool = False,  # LEGACY-DB
 ) -> dict[str, Any]:
     cfg = SC(survey)
-    # LEGACY-DB: the two fetches run concurrently, so opting into legacy costs
-    # max() rather than sum() of the two upstream timeouts. A plain gather is
-    # safe because fetch_probability_rows answers None instead of raising —
-    # the required fetch still propagates, the optional one cannot break the
-    # panel, and that tolerance is deleted along with legacy_classifiers.
-    raw, legacy_raw = await asyncio.gather(
-        alerce_client._get(cfg.prob_url(oid)),
-        legacy_classifiers.fetch_probability_rows(
-            survey=survey, oid=oid, enabled=include_legacy
-        ),
-    )
+    raw = await alerce_client._get(cfg.prob_url(oid))
     ctx = shape_probability_context(raw, survey=survey, classifier=classifier)
-    if legacy_raw:  # LEGACY-DB
-        ctx = legacy_classifiers.merge_probability_context(
-            ctx,
-            legacy_raw,
-            survey=survey,
-            classifier=classifier,
-            shape=shape_probability_context,
-        )
+    # LEGACY-DB BEGIN (delete through LEGACY-DB END; nothing to put back)
+    ctx = await legacy_classifiers.merge_probability_context_into(
+        ctx,
+        survey=survey,
+        oid=oid,
+        classifier=classifier,
+        enabled=include_legacy,
+        shape=shape_probability_context,
+    )
+    # LEGACY-DB END
     return ctx
