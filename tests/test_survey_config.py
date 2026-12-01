@@ -116,3 +116,33 @@ def test_owns_classifier_row_keeps_rows_without_survey_id():
     tidy_classifiers; a strict filter would drop every legacy entry."""
     for survey in ("ztf", "lsst"):
         assert SC(survey).owns_classifier_row({"classifier_name": "x"})
+
+
+# --- taxonomy-branch suppression --------------------------------------------
+
+def test_branch_classifiers_are_hidden_for_both_families():
+    from src.services.survey_config import is_hidden_classifier
+
+    for family in ("lc_classifier_BHRF_forced_phot", "lc_classifier"):
+        for branch in ("periodic", "stochastic", "transient"):
+            assert is_hidden_classifier(f"{family}_{branch}")
+
+
+def test_top_and_final_classifiers_are_not_hidden():
+    """`final = top x branch`, so top and final together already say
+    everything a branch radar could; those two must survive."""
+    from src.services.survey_config import is_hidden_classifier
+
+    for name in (
+        "lc_classifier_BHRF_forced_phot",
+        "lc_classifier_BHRF_forced_phot_top",
+        "lc_classifier",
+        "lc_classifier_top",
+        "stamp_classifier",
+        "stamp_classifier_2025_beta",
+        "LC_classifier_ATAT_forced_phot(beta)",
+        "stamp_classifier_rubin_beta_20260421",
+        "stamp_sn_offnuclear_rubin_beta",
+        None,
+    ):
+        assert not is_hidden_classifier(name)

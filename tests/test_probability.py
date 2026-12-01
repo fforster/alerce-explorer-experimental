@@ -17,17 +17,17 @@ def test_groups_by_classifier_name_and_version():
     raw = [
         _row("lc_classifier_top", "1.0", "SN", 0.8),
         _row("lc_classifier_top", "1.0", "AGN", 0.2),
-        _row("lc_classifier_transient", "2.0", "SN", 0.5),
-        _row("lc_classifier_transient", "2.0", "AGN", 0.5),
+        _row("stamp_classifier", "2.0", "SN", 0.5),
+        _row("stamp_classifier", "2.0", "AGN", 0.5),
     ]
     out = shape_probability_context(raw, survey="lsst")
     keys = [g["key"] for g in out["groups"]]
-    assert keys == ["lc_classifier_top v1.0", "lc_classifier_transient v2.0"]
+    assert keys == ["lc_classifier_top v1.0", "stamp_classifier v2.0"]
 
 
 def test_default_key_matches_survey_primary_classifier():
     raw = [
-        _row("lc_classifier_transient", "2.0", "SN", 0.5),
+        _row("stamp_classifier", "2.0", "SN", 0.5),
         _row("stamp_classifier_rubin_beta_20260421", "2.0.2", "SN", 0.8),
     ]
     out = shape_probability_context(raw, survey="lsst")
@@ -37,9 +37,9 @@ def test_default_key_matches_survey_primary_classifier():
 
 
 def test_default_key_falls_back_to_first_when_primary_absent():
-    raw = [_row("lc_classifier_transient", "2.0", "SN", 0.5)]
+    raw = [_row("stamp_classifier", "2.0", "SN", 0.5)]
     out = shape_probability_context(raw, survey="lsst")
-    assert out["default_key"] == "lc_classifier_transient v2.0"
+    assert out["default_key"] == "stamp_classifier v2.0"
 
 
 def test_empty_raw_returns_no_groups():
@@ -78,7 +78,7 @@ def test_classifier_override_falls_back_when_no_match():
     """Unknown classifier override → survey primary wins."""
     raw = [
         _row("lc_classifier_top", "1.0", "SN", 0.8),
-        _row("lc_classifier_transient", "2.0", "SN", 0.5),
+        _row("stamp_classifier", "2.0", "SN", 0.5),
     ]
     out = shape_probability_context(raw, survey="lsst", classifier="not_a_classifier")
     assert out["default_key"] == "lc_classifier_top v1.0"
@@ -133,3 +133,20 @@ def test_groups_carry_a_display_label_equal_to_key_by_default():
     g = ctx["groups"][0]
     assert g["label"] == g["key"]
     assert g["is_legacy"] is False
+
+
+def test_branch_classifiers_are_kept_out_of_the_radar_picker():
+    ctx = shape_probability_context(
+        [
+            _row("lc_classifier_BHRF_forced_phot", 220, "SNIa", 0.5),
+            _row("lc_classifier_BHRF_forced_phot_top", 220, "Transient", 0.9),
+            _row("lc_classifier_BHRF_forced_phot_transient", 220, "SNIa", 0.56),
+            _row("lc_classifier_BHRF_forced_phot_periodic", 220, "RRLab", 0.1),
+            _row("lc_classifier_BHRF_forced_phot_stochastic", 220, "QSO", 0.1),
+        ],
+        survey="ztf",
+    )
+    assert [g["classifier_name"] for g in ctx["groups"]] == [
+        "lc_classifier_BHRF_forced_phot",
+        "lc_classifier_BHRF_forced_phot_top",
+    ]

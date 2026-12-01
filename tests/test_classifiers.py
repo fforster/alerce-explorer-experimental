@@ -80,3 +80,17 @@ def test_tidy_keeps_rows_without_survey_id():
     by this same function — a strict filter would drop all of them."""
     raw = [{"classifier_name": "stamp_classifier_rubin_beta", "classes": ["SN"]}]
     assert len(tidy_classifiers(raw, "lsst")) == 1
+
+
+def test_branch_classifiers_are_kept_out_of_the_search_dropdown():
+    raw = [
+        {"classifier_name": "lc_classifier_BHRF_forced_phot", "classes": ["SNIa"]},
+        {"classifier_name": "lc_classifier_BHRF_forced_phot_top", "classes": ["Transient"]},
+        {"classifier_name": "lc_classifier_BHRF_forced_phot_transient", "classes": ["SNIa"]},
+        {"classifier_name": "lc_classifier_periodic", "classes": ["RRLab"]},
+        {"classifier_name": "lc_classifier_stochastic", "classes": ["QSO"]},
+    ]
+    assert [e["classifier_name"] for e in tidy_classifiers(raw, "ztf")] == [
+        "lc_classifier_BHRF_forced_phot",
+        "lc_classifier_BHRF_forced_phot_top",
+    ]

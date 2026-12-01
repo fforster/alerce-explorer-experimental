@@ -10,7 +10,7 @@ from typing import Any
 
 from . import alerce_client
 from . import legacy_classifiers  # LEGACY-DB
-from .survey_config import SC
+from .survey_config import SC, is_hidden_classifier
 
 # Lower = earlier in the dropdown. Unknown classifiers fall back to 999.
 # The survey's `default_classifier` (in survey_config.py) should appear at
@@ -67,6 +67,8 @@ def tidy_classifiers(raw: Any, survey: str) -> list[dict[str, Any]]:
         # The multisurvey endpoint returns EVERY survey's classifiers in one
         # list, so without this the LSST dropdown also offered ZTF's.
         if not cfg.owns_classifier_row(row):
+            continue
+        if is_hidden_classifier(name):
             continue
         classes = row.get("classes") or []
         version = row.get("classifier_version")

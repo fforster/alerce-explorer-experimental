@@ -190,6 +190,34 @@ def _lsst_extra_params(params: dict[str, object]) -> dict[str, object]:
     return out
 
 
+# Taxonomy-branch classifiers hidden from every classifier menu.
+#
+# The hierarchical classifiers publish a top-level 3-class model, one
+# conditional sub-model per branch, and the final flat model over every class.
+# The branches are redundant by construction: `final = top x branch`, so the
+# pair already on offer carries everything a branch radar could show, and three
+# near-duplicate entries per family crowd both menus for nothing. (Checked on
+# ZTF19abluyxo: final / (top * branch) == 1.0000 for every class, all three
+# branches.)
+#
+# Matched by SUFFIX so one rule covers every family: the current
+# lc_classifier_BHRF_forced_phot_* and the legacy lc_classifier_*. `_top` is
+# deliberately NOT here — it is the 3-class summary and reads fine alone.
+#
+# This is a display rule, not a data one: the filters still work if a URL names
+# a branch classifier directly, so an existing deep link keeps functioning.
+HIDDEN_CLASSIFIER_SUFFIXES: tuple[str, ...] = (
+    "_periodic",
+    "_stochastic",
+    "_transient",
+)
+
+
+def is_hidden_classifier(name: str | None) -> bool:
+    """Is this a taxonomy-branch classifier we keep out of the menus?"""
+    return bool(name) and name.endswith(HIDDEN_CLASSIFIER_SUFFIXES)
+
+
 SURVEY_CONFIG: dict[str, SurveyConfig] = {
     "lsst": SurveyConfig(
         name="lsst",

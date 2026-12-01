@@ -11,7 +11,7 @@ from typing import Any
 
 from . import alerce_client
 from . import legacy_classifiers  # LEGACY-DB
-from .survey_config import SC
+from .survey_config import SC, is_hidden_classifier
 
 
 def _format_version(version: Any) -> Any:
@@ -72,6 +72,8 @@ def shape_probability_context(
     by_key: dict[str, dict[str, Any]] = {}
     for row in rows:
         if not row.get("class_name"):
+            continue
+        if is_hidden_classifier(row.get("classifier_name")):
             continue
         key = _group_key(row)
         group = by_key.setdefault(
