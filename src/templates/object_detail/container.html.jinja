@@ -216,7 +216,7 @@
           checkbox hasn't rendered yet (the two load concurrently).
         -#}
         data-include-legacy="{{ 1 if include_legacy else 0 }}"
-        hx-vals='js:{...send_legacy_flag(this)}'
+        hx-vals='js:{...send_legacy_flag()}'
         {# LEGACY-DB END #}
         hx-trigger="load, legacy:changed from:body"
         hx-swap="innerHTML"
