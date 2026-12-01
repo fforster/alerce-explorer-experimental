@@ -15,7 +15,25 @@ function _val(id) {
 // Reads `.checked`, NOT `_val()` — a checkbox's `.value` is "on" either way.
 function send_legacy_flag(el) {
   const box = document.getElementById("include-legacy");
-  const on = box ? box.checked : el?.dataset?.includeLegacy === "1";
+  let on;
+  if (box) {
+    on = box.checked;
+    // Remember it: the checkbox only exists on a survey that HAS a legacy DB,
+    // so switching to LSST and back would otherwise drop the flag silently —
+    // there is nothing for hx-include to serialize while LSST is showing.
+    try {
+      sessionStorage.setItem("explorer.include_legacy", on ? "1" : "0");
+    } catch {}
+  } else if (el?.dataset?.includeLegacy != null) {
+    // Deep link whose sidebar hasn't rendered yet: trust the server's seed.
+    on = el.dataset.includeLegacy === "1";
+  } else {
+    try {
+      on = sessionStorage.getItem("explorer.include_legacy") === "1";
+    } catch {
+      on = false;
+    }
+  }
   return on ? { include_legacy: 1 } : {};
 }
 // LEGACY-DB END
