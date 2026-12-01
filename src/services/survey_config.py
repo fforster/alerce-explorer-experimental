@@ -139,7 +139,6 @@ class SurveyConfig:
             return None
         return self.legacy_prob_url_template.format(oid=oid)
 
-    # LEGACY-DB
     def has_legacy_db(self) -> bool:
         return self.legacy_prob_url_template is not None
     # LEGACY-DB END
@@ -288,7 +287,6 @@ SURVEY_CONFIG: dict[str, SurveyConfig] = {
         legacy_prob_url_template=(
             "https://api.alerce.online/ztf/v1/objects/{oid}/probabilities"
         ),
-        # LEGACY-DB
         legacy_classifiers_url="https://api.alerce.online/ztf/v1/classifiers",
         # LEGACY-DB END
         stamp_full_size=63,

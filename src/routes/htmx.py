@@ -252,14 +252,15 @@ def _share_url(
         params.append(("page", str(page)))
     if identifier:
         params.append(("identifier", identifier))
-    # LEGACY-DB: a display option, not a filter — it never changes which
-    # objects match. It rides the URL anyway so a shared link reproduces what
-    # the sender saw, and so a deep link straight to a detail view renders the
-    # radar with it already applied (no sidebar/panel load race). On removal
-    # the param simply stops being declared; FastAPI ignores unknown params,
-    # so an old link degrades to the default view.
-    if include_legacy:  # LEGACY-DB
-        params.append(("include_legacy", "1"))  # LEGACY-DB
+    # LEGACY-DB BEGIN. A display option, not a filter — it never changes
+    # which objects match. It rides the URL anyway so a shared link reproduces
+    # what the sender saw, and so a deep link straight to a detail view renders
+    # the radar with it already applied (no sidebar/panel load race). On
+    # removal the param simply stops being declared; FastAPI ignores unknown
+    # params, so an old link degrades to the default view.
+    if include_legacy:
+        params.append(("include_legacy", "1"))
+    # LEGACY-DB END
     # safe="," keeps the OID-list separators literal (`oid=123,456,789`) instead
     # of percent-encoding them to `%2C`, matching the production explorer's URL.
     return "/" if not params else f"/?{urlencode(params, safe=',')}"
@@ -396,7 +397,8 @@ async def search_form(
     _validate_survey(survey)
     try:
         tidy = await classifiers_service.get_tidy_classifiers(
-            survey, include_legacy=include_legacy  # LEGACY-DB
+            survey,
+            include_legacy=include_legacy,  # LEGACY-DB
         )
     except Exception as e:  # upstream API unreachable
         log.warning("classifier fetch failed for %s: %s", survey, e)
@@ -437,11 +439,12 @@ async def search_form(
             "selected_dec": dec,
             "selected_radius": radius,
             "selected_oids": oids,
-            # LEGACY-DB: `has_legacy_db` keeps the survey branch in the config
-            # rather than the template, so the checkbox simply doesn't exist
-            # for a survey that never had a legacy database.
-            "has_legacy_db": SC(survey).has_legacy_db(),  # LEGACY-DB
-            "include_legacy": include_legacy,  # LEGACY-DB
+            # LEGACY-DB BEGIN. `has_legacy_db` keeps the survey branch in
+            # the config rather than the template, so the checkbox simply
+            # doesn't exist for a survey that never had a legacy database.
+            "has_legacy_db": SC(survey).has_legacy_db(),
+            "include_legacy": include_legacy,
+            # LEGACY-DB END
         },
     )
 
