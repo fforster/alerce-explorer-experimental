@@ -15,7 +15,11 @@ These models are being deprecated. When they go, this is a delete, not an edit.
 REMOVAL CHECKLIST — `grep -rn LEGACY-DB src tests tests-e2e` should come back
 empty when you are done:
 
-  1. Delete this file and tests/test_legacy_classifiers.py.
+  0. Rehearse it first on a throwaway branch — the script does steps 1-9
+     mechanically and the suite tells you whether it worked:
+         python3 scripts/rehearse_legacy_removal.py && python3 -m pytest -q
+  1. Delete this file, tests/test_legacy_classifiers.py and
+     scripts/rehearse_legacy_removal.py.
   2. survey_config.py — delete `legacy_prob_url_template`,
      `legacy_classifiers_url`, `legacy_prob_url()`, `has_legacy_db()` and the
      two ZTF values.
