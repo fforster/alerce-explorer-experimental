@@ -112,6 +112,7 @@ def test_owns_classifier_row_accepts_string_and_name_forms():
 
 
 def test_owns_classifier_row_keeps_rows_without_survey_id():
-    """Older recordings predate `survey_id`; dropping them empties the dropdown."""
+    """The legacy ZTF payload has no `survey_id` and goes through the same
+    tidy_classifiers; a strict filter would drop every legacy entry."""
     for survey in ("ztf", "lsst"):
         assert SC(survey).owns_classifier_row({"classifier_name": "x"})

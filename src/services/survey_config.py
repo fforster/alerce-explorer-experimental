@@ -23,7 +23,9 @@ class SurveyConfig:
     # `survey_id`; without this the LSST dropdown lists ZTF's classifiers too.
     # Several spellings are accepted because `survey_id` appears as an int here
     # and as a name ("lsst") on the object/probability endpoints. A row that
-    # carries no `survey_id` at all is kept — older recordings predate the field.
+    # carries no `survey_id` at all is KEPT: the legacy ZTF classifier payload
+    # has no such field and is tidied by the same function, and older recorded
+    # fixtures predate the field too — dropping those rows empties the dropdown.
     classifier_survey_ids: tuple[Any, ...]
     objects_path: str
     object_path_template: str  # uses {oid}
@@ -82,6 +84,14 @@ class SurveyConfig:
     stamp_full_size: int | None = None
     detector_shape: tuple[int, int] | None = None
 
+    # LEGACY-DB (delete with services/legacy_classifiers.py) — the
+    # pre-multisurvey ZTF classifier/probability database, read only when the
+    # "Include legacy" checkbox is ticked. ZTF-only: LSST never had one, and
+    # leaving these None is what makes the flag a no-op there with no survey
+    # branch anywhere. See legacy_classifiers.py for the removal checklist.
+    legacy_prob_url_template: str | None = None
+    legacy_classifiers_url: str | None = None
+
     def classifiers_url(self) -> str:
         return self.classifiers_url_template
 
@@ -90,8 +100,7 @@ class SurveyConfig:
 
         The multisurvey endpoint is not server-filtered, so an unfiltered list
         put ZTF's classifiers in the LSST dropdown. A row with no `survey_id`
-        is kept: the key is newer than some recorded fixtures, and dropping
-        those rows would empty the dropdown under replay.
+        is kept — see the field's comment: the legacy payload has none.
         """
         sid = row.get("survey_id")
         if sid is None:
@@ -122,6 +131,16 @@ class SurveyConfig:
 
     def prob_url(self, oid: str) -> str:
         return self.prob_url_template.format(oid=oid)
+
+    # LEGACY-DB
+    def legacy_prob_url(self, oid: str) -> str | None:
+        if not self.legacy_prob_url_template:
+            return None
+        return self.legacy_prob_url_template.format(oid=oid)
+
+    # LEGACY-DB
+    def has_legacy_db(self) -> bool:
+        return self.legacy_prob_url_template is not None
 
     def features_url(self, oid: str) -> str | None:
         if not self.features_url_template:
@@ -263,6 +282,12 @@ SURVEY_CONFIG: dict[str, SurveyConfig] = {
         # ZTF cutouts are 63x63 px carved out of a 3072x3080 CCD *quadrant*
         # (each 6144x6160 CCD is read out as four quadrants). An alert closer
         # than 31 px to a quadrant edge yields a clipped, off-centre cutout.
+        # LEGACY-DB
+        legacy_prob_url_template=(
+            "https://api.alerce.online/ztf/v1/objects/{oid}/probabilities"
+        ),
+        # LEGACY-DB
+        legacy_classifiers_url="https://api.alerce.online/ztf/v1/classifiers",
         stamp_full_size=63,
         detector_shape=(3072, 3080),
     ),

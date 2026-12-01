@@ -33,6 +33,9 @@
       search-button and mobile-sticky <style> blocks further down. Colors
       mirror the Tailwind theme tokens (bg/border/text/accent).
     */
+    /* LEGACY-DB: delete with the "Include legacy" checkbox above. */
+    .legacy-toggle { display: inline-flex; align-items: center; gap: 4px; margin-top: 6px; cursor: pointer; }
+    .legacy-toggle input { width: 12px; height: 12px; margin: 0; accent-color: #1976d2; cursor: pointer; }
     .filter-tip { position: relative; display: inline-flex; align-items: center; color: #6e6e6e; cursor: help; outline: none; }
     .filter-tip:hover, .filter-tip:focus-visible { color: #1976d2; }
     /*
@@ -85,7 +88,7 @@
         data-survey-value="lsst"
         class="tw-px-3 tw-py-0.5 tw-text-xs tw-rounded tw-cursor-pointer
           {% if survey == 'lsst' %}tw-bg-accent tw-text-bg-primary{% else %}tw-border tw-border-border tw-text-text-secondary{% endif %}"
-        hx-get="{{ API_URL }}/htmx/search_objects/?survey=lsst"
+        hx-get="{{ API_URL }}/htmx/search_objects/?survey=lsst{% if include_legacy %}&include_legacy=1{% endif %}"  {# LEGACY-DB #}
         hx-target="#search-form-slot"
         hx-swap="innerHTML"
       >LSST</button>
@@ -94,11 +97,43 @@
         data-survey-value="ztf"
         class="tw-px-3 tw-py-0.5 tw-text-xs tw-rounded tw-cursor-pointer
           {% if survey == 'ztf' %}tw-bg-accent tw-text-bg-primary{% else %}tw-border tw-border-border tw-text-text-secondary{% endif %}"
-        hx-get="{{ API_URL }}/htmx/search_objects/?survey=ztf"
+        hx-get="{{ API_URL }}/htmx/search_objects/?survey=ztf{% if include_legacy %}&include_legacy=1{% endif %}"  {# LEGACY-DB #}
         hx-target="#search-form-slot"
         hx-swap="innerHTML"
       >ZTF</button>
     </div>
+    {#
+      LEGACY-DB (delete with services/legacy_classifiers.py).
+      Rendered only for a survey that HAS a legacy database — `has_legacy_db`
+      comes from SURVEY_CONFIG, so there is no survey branch here and the
+      control simply doesn't exist for LSST.
+      Additive, never exclusive: ticking it adds the old models alongside the
+      current ones, it never switches to them.
+    #}
+    {% if has_legacy_db %}
+      <label class="legacy-toggle tw-text-xs tw-text-text-secondary">
+        <input
+          type="checkbox"
+          id="include-legacy"
+          {% if include_legacy %}checked{% endif %}
+          {# survey + every other filter comes from send_form_Data below, so
+             naming it here too would just send the param twice. #}
+          hx-get="{{ API_URL }}/htmx/search_objects/"
+          hx-target="#search-form-slot"
+          hx-swap="innerHTML"
+          hx-trigger="change"
+          hx-vals='js:{...send_form_Data()}'
+          {# Plain onchange, NOT hx-on::after-request: this checkbox's own
+             hx-get swaps #search-form-slot, which contains the checkbox, so
+             the element owning an after-request handler is destroyed before
+             that event fires. onchange runs first, and an open radar's
+             hx-vals then reads the already-updated box. #}
+          onchange="document.body.dispatchEvent(new Event('legacy:changed'))"
+        />
+        Include legacy
+        {{ tip("Also read ALeRCE's older classifier database (ZTF only). Its entries are marked “(legacy)” and listed last; the current models always take precedence and are never replaced. These models are being retired, so this is a transitional option.") }}
+      </label>
+    {% endif %}
   </div>
 
   <div>

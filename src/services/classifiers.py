@@ -6,9 +6,11 @@ ordering matches the prototype so the "top" classifier lands first.
 """
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from . import alerce_client
+from . import legacy_classifiers  # LEGACY-DB
 from .survey_config import SC
 
 # Lower = earlier in the dropdown. Unknown classifiers fall back to 999.
@@ -96,6 +98,21 @@ def tidy_classifiers(raw: Any, survey: str) -> list[dict[str, Any]]:
     return result
 
 
-async def get_tidy_classifiers(survey: str) -> list[dict[str, Any]]:
-    raw = await alerce_client.get_classifiers(survey)
-    return tidy_classifiers(raw, survey)
+async def get_tidy_classifiers(
+    survey: str,
+    *,
+    include_legacy: bool = False,  # LEGACY-DB
+) -> list[dict[str, Any]]:
+    # LEGACY-DB: see get_probability_context for why a plain gather is safe.
+    raw, legacy_raw = await asyncio.gather(
+        alerce_client.get_classifiers(survey),
+        legacy_classifiers.fetch_classifier_rows(
+            survey=survey, enabled=include_legacy
+        ),
+    )
+    entries = tidy_classifiers(raw, survey)
+    if legacy_raw:  # LEGACY-DB
+        entries = legacy_classifiers.append_legacy_only(
+            entries, legacy_raw, survey=survey, tidy=tidy_classifiers
+        )
+    return entries

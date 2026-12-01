@@ -7,9 +7,11 @@ we group here and let the template embed the whole payload as JSON.
 """
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from . import alerce_client
+from . import legacy_classifiers  # LEGACY-DB
 from .survey_config import SC
 
 
@@ -36,7 +38,13 @@ def _format_version(version: Any) -> Any:
 def _group_key(row: dict[str, Any]) -> str:
     name = row.get("classifier_name") or "?"
     version = _format_version(row.get("classifier_version"))
-    return f"{name} v{version}" if version else name
+    if not version:
+        return name
+    # The "v" prefix only makes sense for a bare number. Some versions are
+    # self-describing strings ("hierarchical_rf_1.1.0", "stamp_classifier_1.0.0")
+    # and "vhierarchical_rf_1.1.0" reads like a typo.
+    text = str(version)
+    return f"{name} v{text}" if text[:1].isdigit() else f"{name} {text}"
 
 
 def shape_probability_context(
@@ -124,8 +132,31 @@ def shape_probability_context(
 
 
 async def get_probability_context(
-    *, survey: str, oid: str, classifier: str | None = None
+    *,
+    survey: str,
+    oid: str,
+    classifier: str | None = None,
+    include_legacy: bool = False,  # LEGACY-DB
 ) -> dict[str, Any]:
     cfg = SC(survey)
-    raw = await alerce_client._get(cfg.prob_url(oid))
-    return shape_probability_context(raw, survey=survey, classifier=classifier)
+    # LEGACY-DB: the two fetches run concurrently, so opting into legacy costs
+    # max() rather than sum() of the two upstream timeouts. A plain gather is
+    # safe because fetch_probability_rows answers None instead of raising —
+    # the required fetch still propagates, the optional one cannot break the
+    # panel, and that tolerance is deleted along with legacy_classifiers.
+    raw, legacy_raw = await asyncio.gather(
+        alerce_client._get(cfg.prob_url(oid)),
+        legacy_classifiers.fetch_probability_rows(
+            survey=survey, oid=oid, enabled=include_legacy
+        ),
+    )
+    ctx = shape_probability_context(raw, survey=survey, classifier=classifier)
+    if legacy_raw:  # LEGACY-DB
+        ctx = legacy_classifiers.merge_probability_context(
+            ctx,
+            legacy_raw,
+            survey=survey,
+            classifier=classifier,
+            shape=shape_probability_context,
+        )
+    return ctx

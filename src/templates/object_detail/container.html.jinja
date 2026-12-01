@@ -207,7 +207,16 @@
         id="radar-slot"
         class="tw-col-span-1 tw-min-h-0"
         hx-get="{{ API_URL }}/htmx/probability?oid={{ oid }}&survey_id={{ survey_id }}{% if classifier %}&classifier={{ classifier|urlencode }}{% endif %}"
-        hx-trigger="load"
+        {#-
+          LEGACY-DB. The flag is NOT baked into the URL here: hx-get is
+          rendered once, so a later toggle would re-fetch with the stale
+          value. hx-vals is evaluated per request instead, and
+          `data-include-legacy` seeds it for a deep link whose sidebar
+          checkbox hasn't rendered yet (the two load concurrently).
+        -#}
+        data-include-legacy="{{ 1 if include_legacy else 0 }}"
+        hx-vals='js:{...send_legacy_flag(this)}'
+        hx-trigger="load, legacy:changed from:body"
         hx-swap="innerHTML"
       >
         <div class="tw-bg-bg-card tw-border tw-border-border tw-rounded tw-p-4 tw-text-xs tw-text-text-muted">

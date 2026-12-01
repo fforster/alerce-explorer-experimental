@@ -181,6 +181,10 @@
       {%- if initial_ra is not none and initial_dec is not none %}&ra={{ initial_ra }}&dec={{ initial_dec }}{% if initial_radius is not none %}&radius={{ initial_radius }}{% endif %}{% endif %}
       {%- if initial_oids %}&oids={{ initial_oids|urlencode }}{% endif %}
       {%- if initial_page and initial_page > 1 %}&page={{ initial_page }}{% endif %}
+      {#- LEGACY-DB: display option, not a filter — deliberately NOT added to
+          the `elif` below, so `/?include_legacy=1` alone must not pre-run a
+          listing. #}
+      {%- if initial_include_legacy %}&include_legacy=1{% endif %}
     {%- endset %}
 
     <aside id="search-panel" class="tw-w-80 tw-flex-shrink-0 tw-bg-bg-secondary tw-border-r tw-border-border tw-overflow-y-auto">

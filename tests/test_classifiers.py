@@ -76,6 +76,7 @@ def test_tidy_filters_the_shared_list_by_survey():
 
 
 def test_tidy_keeps_rows_without_survey_id():
-    """Recorded fixtures predate `survey_id`; a strict filter would empty these."""
+    """The legacy payload carries no `survey_id`, and legacy entries are tidied
+    by this same function — a strict filter would drop all of them."""
     raw = [{"classifier_name": "stamp_classifier_rubin_beta", "classes": ["SN"]}]
     assert len(tidy_classifiers(raw, "lsst")) == 1
