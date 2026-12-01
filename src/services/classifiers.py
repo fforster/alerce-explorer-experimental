@@ -99,7 +99,7 @@ def tidy_classifiers(raw: Any, survey: str) -> list[dict[str, Any]]:
 
 async def get_tidy_classifiers(
     survey: str,
-    *,
+    *,  # LEGACY-DB (this bare * exists only for include_legacy)
     include_legacy: bool = False,  # LEGACY-DB
 ) -> list[dict[str, Any]]:
     raw = await alerce_client.get_classifiers(survey)
