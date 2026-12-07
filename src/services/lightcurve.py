@@ -20,6 +20,7 @@ from typing import Any
 
 from . import alerce_client
 from . import executors
+from . import fp_flags
 from . import gp as gp_service
 from . import lc_cache
 from . import ztf_dr as ztf_dr_service
@@ -36,7 +37,11 @@ log = logging.getLogger(__name__)
 XSURVEY_RADIUS_ARCSEC = 3.0
 
 
-def _bucket_by_band(normalized: list[dict[str, Any]], cfg) -> list[dict[str, Any]]:
+def _bucket_by_band(
+    normalized: list[dict[str, Any]],
+    cfg,
+    flags: dict[str, int] | None = None,
+) -> list[dict[str, Any]]:
     """Group normalized rows by band, drop rows missing mjd/flux, and order
     bands by the survey's canonical ordering so legend entries stay stable
     across objects."""
@@ -75,6 +80,11 @@ def _bucket_by_band(normalized: list[dict[str, Any]], cfg) -> list[dict[str, Any
                 # consumer skips the row.
                 "ra": d.get("ra"),
                 "dec": d.get("dec"),
+                # Quality flag for forced photometry: the step code of the
+                # first criterion this point fails, else None. See
+                # services/fp_flags.py. The point is kept and marked, not
+                # dropped — the list exists to show WHY a point is bad.
+                "flag_step": (flags or {}).get(str(d.get("identifier"))),
             }
         )
     ordered = [
@@ -95,10 +105,14 @@ def shape_lightcurve(
     fp_raw: list[dict[str, Any]] | None = None,
     multiband_period: float | None = None,
     parametric_fits: dict[str, Any] | None = None,
+    fp_flag_steps: dict[str, int] | None = None,
+    fp_flag_labels: dict[int, str] | None = None,
 ) -> dict[str, Any]:
     cfg = SC(survey)
     det_bands = _bucket_by_band(normalize_dets(raw.get("detections") or [], survey), cfg)
-    fp_bands = _bucket_by_band(normalize_dets(fp_raw or [], survey), cfg)
+    # Flags apply to forced photometry only — detections are never flagged by
+    # the lsst-real criteria, by design.
+    fp_bands = _bucket_by_band(normalize_dets(fp_raw or [], survey), cfg, fp_flag_steps)
 
     return {
         "survey": survey,
@@ -119,6 +133,15 @@ def shape_lightcurve(
         # rendered; per-overlay dict keyed by band lets the client hide
         # options that have no data.
         "parametric_fits": parametric_fits or {},
+        # Forced-photometry quality flags (services/fp_flags.py). Empty
+        # when the survey has no list or the artifact is absent, which is
+        # how the client knows not to render the "Hide flagged" control.
+        "n_fp_flagged": sum(
+            1 for b in fp_bands for p in b["points"] if p.get("flag_step")
+        ),
+        "fp_flag_labels": {
+            str(k): v for k, v in (fp_flag_labels or {}).items()
+        },
     }
 
 
@@ -289,21 +312,54 @@ async def _fetch_lc_fp_bundle(*, survey: str, oid: str) -> dict[str, Any] | None
     fp_url = cfg.fp_url(oid) if cfg.has_forced_phot else None
     if fp_url is None:
         return None
-    raw, fp_resp = await asyncio.gather(
+    # The object record rides along only for the FP quality flags: step 2
+    # compares each forced position against the object's mean position. It is
+    # a third concurrent leg, so it costs no wall-clock, and a failure just
+    # means step 2 can't be evaluated — never a broken panel.
+    want_flags = cfg.fp_flags_enabled
+    raw, fp_resp, obj = await asyncio.gather(
         alerce_client._get(cfg.lightcurve_url(oid)),
         _fetch_fp(fp_url),
+        alerce_client.get_object(survey, oid) if want_flags else _none(),
         return_exceptions=True,
     )
     if isinstance(raw, Exception):
         raise raw
     if isinstance(fp_resp, Exception):
         fp_resp = None
+    if isinstance(obj, Exception):
+        log.warning("object fetch for FP flags failed (%s/%s): %s", survey, oid, obj)
+        obj = None
     if not isinstance(raw, dict):
         raise ValueError(f"Unexpected lightcurve response shape: {type(raw).__name__}")
     if survey == "ztf" and isinstance(raw.get("detections"), list):
         raw["detections"] = _merge_ztf_v2_corr(raw["detections"], fp_resp)
     fp_raw = _extract_fp(fp_resp, survey)
-    return shape_lightcurve(raw, survey=survey, fp_raw=fp_raw)
+
+    flag_steps: dict[str, int] = {}
+    if want_flags:
+        meanra = meandec = None
+        if isinstance(obj, dict):
+            meanra = obj.get("meanra")
+            meandec = obj.get("meandec")
+        flag_steps = fp_flags.flag_steps(
+            normalize_dets(fp_raw, survey),
+            survey=survey,
+            meanra=meanra,
+            meandec=meandec,
+        )
+    return shape_lightcurve(
+        raw,
+        survey=survey,
+        fp_raw=fp_raw,
+        fp_flag_steps=flag_steps,
+        fp_flag_labels=fp_flags.labels() if want_flags else None,
+    )
+
+
+async def _none() -> None:
+    """Placeholder leg so the gather above keeps a fixed shape."""
+    return None
 
 
 async def _fetch_lc_xsurvey_bundle(
@@ -435,7 +491,14 @@ def _iter_band_points(
     reading `flux_key` (`"flux"` for difference flux, `"sci_flux"` for science
     flux). Rows missing the chosen flux are skipped — so a science-flux fit
     naturally drops difference-only epochs. Bands without a configured central
-    wavelength (an `unknown` bucket) are skipped too."""
+    wavelength (an `unknown` bucket) are skipped too.
+
+    Points carrying a forced-photometry quality flag are skipped as well. This
+    is the ONLY place that keeps unreliable photometry out of the GP, and
+    therefore out of the colour-evolution panel, which derives from the GP grid
+    rather than from the light curve. Detections never carry a flag, so this
+    only ever bites forced photometry. The chart still draws these points —
+    marked — so the exclusion is visible rather than silent."""
     wl = SC(survey).band_wavelengths
     for band in bundle.get(key) or []:
         lam = wl.get(band.get("name"))
@@ -445,6 +508,8 @@ def _iter_band_points(
             mjd = p.get("mjd")
             flux = p.get(flux_key)
             if mjd is None or flux is None:
+                continue
+            if p.get("flag_step"):
                 continue
             yield band.get("name"), lam, mjd, flux, p.get(eflux_key)
 

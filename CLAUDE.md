@@ -206,6 +206,39 @@ These are the traps — read the referenced sections in `../ALeRCE_explorer/CLAU
     - The stall outlasts `_CATALOG_DEADLINE` because `asyncio.wait_for` abandons only the *wait*: the timed-out thread keeps its pool slot until its own HTTP request unwinds. That is why 30 s deadlines produced a 64 s stall.
     - `tests/test_executors.py` locks the isolation property directly — saturate one pool, assert the other still answers. The old bug passed every test in all three tiers, because it needs real concurrent load to show up.
 
+21. **Forced-photometry quality flags are half shipped, half recomputed (`services/fp_flags.py`)** —
+    the `lsst-real` list marks 17.5 M unreliable LSST forced points (36 % of all of them) with the
+    **first** of six criteria each fails. Steps 1-3 (`flux == 0`; position > 0.2" from the object
+    mean; an error cut) are *exactly* reproducible from what the API already returns, so the
+    explorer recomputes them; steps 4-6 need a per-(visit, detector) astrometric fit the API does
+    not expose, so only those 1.5 M ids ship. That split is what makes it fit: 2 MB instead of
+    64 MB, 13.6 MB resident instead of ~140 MB on a 908 MB box. Shipping the astrometric *inputs*
+    instead would be 30.5 MB plus amp health plus CCD geometry plus a reimplementation of the pixel
+    mapping — 15x the space to recompute a known answer.
+    - **The step 1-3 constants live in the artifact's header, not in the source.** Refreshing the
+      file refreshes the criteria; hard-coding them is how the explorer would quietly drift from
+      `flag_all_forced.py`. `tests/test_fp_flags.py` re-derives them against the real source file
+      and skips when it is absent, so the drift fails loudly on a workstation and never in CI.
+    - **Order matters.** The source records only the FIRST failing criterion, so the recomputation
+      must test 1 → 2 → 3 in that order or the codes stop being comparable. A point that fails 1-3
+      is never looked up in the shipped ids, because by construction it cannot be a 4-6.
+    - **The index is a sorted int64 array + one vectorised `np.searchsorted` per light curve**, and
+      sortedness is *verified at load*: `searchsorted` on an unsorted array returns a wrong
+      position rather than raising, so a malformed artifact would silently mis-flag points. Probes
+      are pre-sorted for locality (measured 219 µs → 145 µs for 800 probes); a bucketed two-level
+      index was built and measured at 1597 µs — **7x slower** — because numpy cannot vectorise a
+      search over per-element ranges.
+    - **`_iter_band_points` is the single place the exclusion happens.** Skipping flagged points
+      there is what keeps them out of the GP *and* the colour-evolution panel, which derives from
+      the GP grid rather than from the light curve. The chart still draws them, marked, so the
+      exclusion is visible rather than silent; the "flagged" toolbar button is **draw-only**.
+    - Per-point marking goes through `pointBorderColor` (an array), never `borderColor` — the
+      legend swatch and the error-bar plugin both read `borderColor` off the dataset, and it must
+      stay a scalar. Adding a `$kind: "fp_bad"` dataset instead would break the band-visibility
+      memory of trap #12.
+    - Missing, stale or malformed artifact ⇒ nothing flagged, one log line, no UI. The artifact's
+      presence is the only switch; there is no enable flag.
+
 ## External services the port depends on
 
 - ALeRCE API (LSST and ZTF variants — distinct `apiBase`, `objectsUrl`, `lcUrl`, `fpUrl`, `probUrl`). The production microservices in `multisurveys-apis` are the canonical implementations; depending on how far the tutorial goes, we either call those APIs as a client or re-host a FastAPI sub-app that proxies them.
@@ -354,6 +387,10 @@ src/
     analytics.py             # sink for the rrweb beacons — one JSON line per batch appended to a
                              # gzipped daily log (logs/analytics/YYYY-MM-DD.jsonl.gz), off unless
                              # ANALYTICS_ENABLED, salted-hash IP only. Trap #17
+    fp_flags.py              # forced-photometry quality flags: recomputes the lsst-real
+                             # steps 1-3 from the API payload and looks up the shipped
+                             # steps 4-6 (~1.5 M ids, 2 MB, sorted + searchsorted).
+                             # Degrades to "nothing flagged" with no artifact. Trap #21
     replay.py                # record/replay httpx transport for deterministic offline Playwright
                              # runs (EXPLORER_REPLAY_DIR / EXPLORER_RECORD). Trap #16
     cds_mirrors.py           # mirror failover + health memory for the CDS services (SIMBAD,

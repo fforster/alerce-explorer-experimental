@@ -56,6 +56,53 @@ git pull
 docker compose up -d --build
 ```
 
+## Forced-photometry quality flags
+
+Marks unreliable LSST forced-photometry points in the light curve and keeps
+them out of the GP fit. Driven by a ~2 MB artifact built from the `lsst-real`
+flag list; **absent artifact ⇒ nothing flagged and no UI**, so this is safe to
+leave configured before the file exists.
+
+Build it on the workstation that has the source list (not on the server):
+
+```bash
+python3 scripts/build_fp_flags.py \
+    --source ~/data/lsst_real_astrometry/flags_20261202/alerce_lsst_forced_flags.parquet \
+    --out data/fp_flags.bin.gz
+# source 17,468,684 flagged points 66.5 MB
+# shipped  1,505,758 (steps [4, 5, 6])  1.96 MB
+```
+
+Only steps 4-6 ship. Steps 1-3 are recomputed at request time from what the
+ALeRCE API already returns, which is what keeps this at 2 MB instead of 64 MB
+and ~13.6 MB resident instead of ~140 MB — see `src/services/fp_flags.py`.
+
+Copy it up and restart (no rebuild — the file is bind-mounted, not baked in):
+
+```bash
+scp data/fp_flags.bin.gz explorer-exp:alerce-explorer-experimental/data/
+ssh explorer-exp 'cd alerce-explorer-experimental && docker compose restart app'
+```
+
+`docker compose restart` is belt-and-braces: the app re-reads the file whenever
+its mtime changes, so a plain `scp` is normally enough.
+
+Verify:
+
+```bash
+docker compose logs app | grep fp_flags     # → "loaded 1,505,758 ids ... 13.6 MB resident"
+curl -s 'https://explorer-experiment.alerce.online/htmx/lc_fp?oid=314003014107006318&survey_id=lsst' \
+  | grep -o '"n_fp_flagged":[0-9]*'         # → 86
+```
+
+To turn it off, remove `data/fp_flags.bin.gz` and restart. Refreshing it later
+is the same scp; the step 1-3 constants travel inside the file, so updating it
+also updates the criteria.
+
+**Note on currency.** Recomputed steps 1-3 follow today's mean positions, while
+the shipped steps 4-6 are frozen at the artifact's build date. Forced points
+created after that date get 1-3 but not 4-6 until you refresh.
+
 ## Session-replay analytics
 
 Optional, **off by default**. Records visitor sessions (rrweb) to gzipped daily

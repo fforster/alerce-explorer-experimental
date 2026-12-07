@@ -202,6 +202,28 @@
           render doesn't have coords. The deferred /htmx/lc_info fragment
           calls `lcSetCoords` to stamp data-ra/data-dec and reveal it.
         #}
+        {#
+          Forced-photometry quality flags (services/fp_flags.py). Hidden
+          until the deferred /htmx/lc_fp fragment reports a non-zero
+          `n_fp_flagged` — a survey with no flag list, or a deployment with
+          no artifact, shows no control at all rather than a dead one.
+          Same reveal pattern as the ZTF DR wrap above.
+
+          Draw-only: the GP already excluded these points server-side, so
+          this button never changes a fit.
+        #}
+        <div
+          id="lc-flag-wrap-{{ oid }}"
+          class="lc-flag-wrap tw-inline-flex tw-items-center tw-gap-1 tw-hidden"
+        >
+          <button
+            type="button"
+            class="lc-flag-toggle tw-px-1.5 tw-py-0 tw-text-[11px] tw-border tw-border-border tw-rounded tw-bg-bg-secondary tw-text-text-muted hover:tw-text-text-primary"
+            data-target="lc-canvas-{{ oid }}"
+            data-lc-flagged="shown"
+          >flagged</button>
+        </div>
+
         <div
           id="lc-dr-wrap-{{ oid }}"
           class="lc-dr-wrap tw-inline-flex tw-items-center tw-gap-1 tw-hidden"
