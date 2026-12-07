@@ -13,26 +13,33 @@ function _val(id) {
 // The live checkbox wins when it exists; `data-include-legacy` is the
 // server-rendered fallback for a deep link whose sidebar hasn't loaded yet.
 // Reads `.checked`, NOT `_val()` — a checkbox's `.value` is "on" either way.
-function send_legacy_flag(el) {
+function send_legacy_flag() {
+  // Takes NO element argument on purpose: htmx 1.9 does not bind `this` to the
+  // element when it evaluates `hx-vals='js:{...}'`, so a parameter here is
+  // always undefined. Reading the seed by selector instead is what makes the
+  // deep-link path work at all — passing `this` silently returned "off" for
+  // every shared link.
   const box = document.getElementById("include-legacy");
   let on;
   if (box) {
     on = box.checked;
     // Remember it: the checkbox only exists on a survey that HAS a legacy DB,
-    // so switching to LSST and back would otherwise drop the flag silently —
-    // there is nothing for hx-include to serialize while LSST is showing.
+    // so switching to LSST and back would otherwise drop the flag silently.
     try {
       sessionStorage.setItem("explorer.include_legacy", on ? "1" : "0");
     } catch {}
-  } else if (el?.dataset?.includeLegacy != null) {
-    // Deep link whose sidebar hasn't rendered yet: trust the server's seed.
-    on = el.dataset.includeLegacy === "1";
-  } else {
-    try {
-      on = sessionStorage.getItem("explorer.include_legacy") === "1";
-    } catch {
-      on = false;
-    }
+    return on ? { include_legacy: 1 } : {};
+  }
+  // No checkbox yet: a deep link loads the sidebar and the panels concurrently.
+  // Trust the server's seed on whichever panel asked.
+  const seeded = document.querySelector("[data-include-legacy]");
+  if (seeded) {
+    return seeded.dataset.includeLegacy === "1" ? { include_legacy: 1 } : {};
+  }
+  try {
+    on = sessionStorage.getItem("explorer.include_legacy") === "1";
+  } catch {
+    on = false;
   }
   return on ? { include_legacy: 1 } : {};
 }
