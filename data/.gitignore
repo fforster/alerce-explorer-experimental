@@ -1,0 +1,5 @@
+# The forced-photometry flag artifact is a ~2 MB build product of
+# scripts/build_fp_flags.py, refreshed independently of the code. It is
+# deployed by scp, never committed — see DEPLOY.md.
+*
+!.gitignore

@@ -184,6 +184,15 @@
   // flux error and are therefore asymmetric, with yHi = +∞ when the faint
   // side would need log of a non-positive number. In that case we drop
   // the end cap and let the bar reach the chart edge (visually: "arrow").
+  // Forced-photometry points the lsst-real quality list flags as unreliable
+  // (services/fp_flags.py). Drawn in this grey instead of the band colour, so
+  // they read as "present but not to be trusted" without inventing a new
+  // marker shape — the shape still encodes survey + kind, as everywhere else.
+  const FLAGGED_COLOR = "#6e7681";
+  function isFlagged(p) {
+    return !!(p && p.flag_step);
+  }
+
   const errorBarPlugin = {
     id: "lcErrorBars",
     afterDatasetsDraw(chart) {
@@ -209,6 +218,9 @@
         ctx.lineWidth = 1;
         ds.data.forEach((p, i) => {
           if (!p || p.yLo == null || p.yHi == null) return;
+          // A flagged point's bar must match its marker, or the grey marker
+          // would sit on a band-coloured bar and read as a rendering bug.
+          ctx.strokeStyle = isFlagged(p) ? FLAGGED_COLOR : color;
           const el = meta.data[i];
           if (!el) return;
           const xPx = el.x;
@@ -471,7 +483,7 @@
       // `mjd` rides alongside `x` so the tooltip can format a UTC date
       // even in fold mode (where x becomes phase). foldDataset spreads
       // every field through, so this just needs to be added once here.
-      return { x: p.mjd, y: mag, e, yLo, yHi, mjd: p.mjd, identifier: p.identifier, has_stamp: p.has_stamp };
+      return { x: p.mjd, y: mag, e, yLo, yHi, mjd: p.mjd, identifier: p.identifier, has_stamp: p.has_stamp, flag_step: p.flag_step };
     }
     let y = flux;
     let e = eFlux;
@@ -492,7 +504,7 @@
     }
     const yLo = e != null ? y - e : null;
     const yHi = e != null ? y + e : null;
-    return { x: p.mjd, y, e, yLo, yHi, mjd: p.mjd, identifier: p.identifier, has_stamp: p.has_stamp };
+    return { x: p.mjd, y, e, yLo, yHi, mjd: p.mjd, identifier: p.identifier, has_stamp: p.has_stamp, flag_step: p.flag_step };
   }
 
   // MJD → UTC ISO date for the tooltip. MJD 40587 = 1970-01-01T00:00:00 UTC,
@@ -1098,15 +1110,18 @@
     strip.classList.remove("tw-hidden");
   }
 
-  function buildDatasets(bands, fpBands, drBands, axisMode, sourceMode, distMod, extByBand, drAlpha, foldPeriod, survey, offsetMap) {
+  function buildDatasets(bands, fpBands, drBands, axisMode, sourceMode, distMod, extByBand, drAlpha, foldPeriod, survey, offsetMap, hideFlagged) {
     const extFor = (name) => (extByBand || {})[name] || 0;
     const offsetFor = (name) =>
       (offsetMap && offsetMap.get(name)) || 0;
     const project = (band) => {
       const dMag = offsetFor(band.name);
-      const rows = band.points
+      let rows = band.points
         .map((p) => projectPoint(p, axisMode, sourceMode, distMod, extFor(band.name), dMag))
         .filter(Boolean);
+      // Draw-only: the GP already excluded flagged points server-side, so
+      // hiding them never changes a fit — it only declutters the plot.
+      if (hideFlagged) rows = rows.filter((p) => !isFlagged(p));
       return foldPeriod ? foldDataset(rows, foldPeriod) : rows;
     };
     const detStyle = pointStyleFor(survey);
@@ -1130,21 +1145,30 @@
     // ZTF FP is the inverted variant. FP rows don't carry a stamp
     // identifier, so clicks on them are no-ops.
     const fpRotation = survey === "ztf" ? 180 : 0;
-    const fp = (fpBands || []).map((b) => ({
+    const fp = (fpBands || []).map((b) => {
+      const rows = project(b);
+      const bandColor = BAND_COLORS[b.name] || BAND_COLORS.unknown;
+      return {
       label: `${b.name} (FP)`,
       $survey: survey,
       $kind: "fp",
       $band: b.name,
-      data: project(b),
+      data: rows,
       backgroundColor: "transparent",
-      borderColor: BAND_COLORS[b.name] || BAND_COLORS.unknown,
+      // `borderColor` stays a SCALAR: the legend swatch and the error-bar
+      // plugin both read it off the dataset, and an array or a function there
+      // would break them. Per-point marking goes through pointBorderColor,
+      // which Chart.js applies to the marker only.
+      borderColor: bandColor,
+      pointBorderColor: rows.map((p) => (isFlagged(p) ? FLAGGED_COLOR : bandColor)),
       borderWidth: 1,
       pointStyle: "triangle",
       rotation: fpRotation,
       showLine: false,
       pointRadius: 3,
       pointHoverRadius: 5,
-    }));
+      };
+    });
     // DR points are archival science-only photometry; carry no flux (diff),
     // so projectPoint filters them out in Diff mode automatically. Rendered
     // as small *open* squares in the band color so they're visually
@@ -1426,9 +1450,12 @@
     // and append " ± X.X" suffixes consistent with what the points show.
     const offsetMap = computeOffsetMap(chart, sourceMode, extByBand);
     chart.$lcOffsetMap = offsetMap;
+    // Draw-only: the GP excluded flagged points server-side regardless, so
+    // this never moves a fit.
+    const hideFlagged = !!chart.$lcHideFlagged;
     const baseDatasets = buildDatasets(
       raw.bands, raw.fpBands, drBands, axisMode, sourceMode, distMod, extByBand,
-      chart.$lcDrAlpha, foldPeriod, primarySurvey, offsetMap,
+      chart.$lcDrAlpha, foldPeriod, primarySurvey, offsetMap, hideFlagged,
     );
     // Cross-survey overlay (the *other* survey's matched source). Stays empty
     // until /htmx/lc_xsurvey lands and `lcSetCrossSurvey` populates `$lcXRaw`.
@@ -1440,6 +1467,7 @@
       ? buildDatasets(
           xRaw.bands || [], xRaw.fpBands || [], [], axisMode, sourceMode,
           distMod, extByBand, chart.$lcDrAlpha, foldPeriod, xRaw.survey, offsetMap,
+          hideFlagged,
         )
       : [];
     const overlayDatasets = buildOverlayDatasets(chart, axisMode, distMod, extByBand, foldPeriod, offsetMap, visibility);
@@ -1953,6 +1981,17 @@
                 const sLabel = surveyLabel(ctx.dataset.$survey);
                 const prefix = sLabel ? `${sLabel} ` : "";
                 return `${prefix}${ctx.dataset.label}: ${p.y.toPrecision(4)}${err} ${unit} @ ${xLabel}`;
+              },
+              // Second tooltip line, flagged points only: say WHY. Without
+              // this a grey triangle is just an unexplained grey triangle,
+              // and the whole point of showing flagged points rather than
+              // dropping them is that the reason is visible.
+              afterLabel: (ctx) => {
+                const step = ctx.raw && ctx.raw.flag_step;
+                if (!step) return undefined;
+                const labels = (chart.$lcFlagLabels) || {};
+                const why = labels[String(step)] || `step ${step}`;
+                return `flagged (${step}): ${why} — excluded from the GP fit`;
               },
             },
           },
@@ -2581,12 +2620,18 @@
             const key = `${axis}_${source}_${dist}_${ext}`;
             dataCols.push(key, `e_${key}`);
           }
-    lines.push(["phot_type", "survey", "oid", "candid", "band", "mjd", ...dataCols].join(","));
+    // `flag_step` / `flag_reason`: the lsst-real forced-photometry quality
+    // verdict. Rows are EXPORTED EITHER WAY — the export is the record, so a
+    // flagged point must still appear, annotated. Empty for detections (never
+    // flagged) and for surveys with no flag list.
+    lines.push(["phot_type", "survey", "oid", "candid", "band", "mjd", ...dataCols,
+                "flag_step", "flag_reason"].join(","));
 
     // Per-row: call projectPoint for each of the 16 combinations with the
     // appropriate distmod/extinction. projectPoint returns null when the
     // source flux is null (e.g. sci columns on a point without science
     // photometry, or mag on negative diff flux) → the cell stays empty.
+    const flagLabels = chart.$lcFlagLabels || {};
     const emit = (phot_type, srcSurvey, srcOid, bandList) => {
       // Both oid and candid are always quoted: LSST oids and measurement_ids
       // are 64-bit integers that overflow IEEE 754 doubles, so any consumer
@@ -2618,7 +2663,10 @@
                   cells.push(fmtNum(proj.y), fmtNum(proj.e));
                 }
           const candCell = p.identifier != null ? `"${String(p.identifier)}"` : "";
-          lines.push([phot_type, srcSurvey, oidCell, candCell, band.name, p.mjd, ...cells].join(","));
+          const step = p.flag_step || "";
+          const reason = step ? `"${String((flagLabels[String(step)] || "")).replace(/"/g, '""')}"` : "";
+          lines.push([phot_type, srcSurvey, oidCell, candCell, band.name, p.mjd,
+                      ...cells, step, reason].join(","));
         }
       }
     };
@@ -2775,6 +2823,7 @@
     scope.querySelectorAll(".lc-redshift-input").forEach(bindRedshiftInput);
     scope.querySelectorAll(".lc-ebv-input").forEach(bindEbvInput);
     scope.querySelectorAll(".lc-dr-toggle").forEach(bindDrButton);
+    scope.querySelectorAll(".lc-flag-toggle").forEach(bindFlagButton);
     scope.querySelectorAll(".lc-dr-alpha").forEach(bindDrAlphaSlider);
     scope.querySelectorAll(".lc-overlay-select").forEach(bindOverlaySelect);
     scope.querySelectorAll(".lc-offset-toggle").forEach(bindOffsetToggle);
@@ -2805,6 +2854,71 @@
   // output). We also re-derive the buckets `applyModes` reads
   // (raw.bands / raw.fpBands), preserving any chart state the user has
   // toggled in the meantime (z, ebv, mode, source, fold, overlay).
+  // --- forced-photometry quality flags -------------------------------------
+
+  function bindFlagButton(btn) {
+    if (btn.dataset.lcBound === "1") return;
+    btn.dataset.lcBound = "1";
+    btn.addEventListener("click", () => {
+      const canvasId = btn.dataset.target;
+      const hidden = btn.dataset.lcFlagged === "hidden";
+      window.lcSetHideFlagged(canvasId, !hidden);
+      paintFlagButton(btn, !hidden);
+    });
+  }
+
+  function paintFlagButton(btn, hidden) {
+    const n = btn.dataset.lcFlagCount || "0";
+    btn.dataset.lcFlagged = hidden ? "hidden" : "shown";
+    btn.textContent = hidden ? `flagged hidden (${n})` : `flagged shown (${n})`;
+    btn.title = hidden
+      ? `${n} unreliable forced-photometry points are hidden. Click to show them.`
+      : `${n} forced-photometry points failed the lsst-real quality criteria. `
+        + "They are drawn grey and are already excluded from the GP fit; "
+        + "click to hide them from the plot.";
+    // Mirror the "active" styling the other toolbar toggles use.
+    btn.classList.toggle("tw-bg-accent", hidden);
+    btn.classList.toggle("tw-text-bg-primary", hidden);
+    btn.classList.toggle("tw-bg-bg-secondary", !hidden);
+    btn.classList.toggle("tw-text-text-muted", !hidden);
+  }
+
+  // Called when the deferred FP bundle lands: reveal the control only if this
+  // object actually has flagged points.
+  window.lcRenderFlagToggle = function (chart) {
+    const canvasId = chart.canvas && chart.canvas.id;
+    if (!canvasId) return;
+    const btn = document.querySelector(`.lc-flag-toggle[data-target="${canvasId}"]`);
+    if (!btn) return;
+    const wrap = btn.closest(".lc-flag-wrap");
+    const n = chart.$lcNFlagged || 0;
+    if (wrap) wrap.classList.toggle("tw-hidden", n === 0);
+    if (n === 0) return;
+    btn.dataset.lcFlagCount = String(n);
+    paintFlagButton(btn, !!chart.$lcHideFlagged);
+  };
+
+  // Draw-only flagged-point visibility. Exposed so the toolbar checkbox (and
+  // tests) can drive it without reaching into chart internals.
+  window.lcSetHideFlagged = function (canvasId, hide) {
+    const canvas = document.getElementById(canvasId);
+    const chart = canvas && charts.get(canvas);
+    if (!chart) return;
+    chart.$lcHideFlagged = !!hide;
+    applyModes(chart);
+  };
+
+  window.lcFlagState = function (canvasId) {
+    const canvas = document.getElementById(canvasId);
+    const chart = canvas && charts.get(canvas);
+    if (!chart) return null;
+    return {
+      nFlagged: chart.$lcNFlagged || 0,
+      hidden: !!chart.$lcHideFlagged,
+      labels: chart.$lcFlagLabels || {},
+    };
+  };
+
   window.lcSetBundle = function (canvasId, bundle) {
     const canvas = document.getElementById(canvasId);
     const chart = canvas && charts.get(canvas);
@@ -2813,6 +2927,12 @@
       bands: bundle.bands || [],
       fpBands: bundle.forced_phot_bands || [],
     };
+    // Forced-photometry quality flags. `n_fp_flagged === 0` (no list for this
+    // survey, or no artifact deployed) means the toolbar control stays hidden
+    // entirely — no empty affordance for a feature that has no data.
+    chart.$lcFlagLabels = bundle.fp_flag_labels || {};
+    chart.$lcNFlagged = bundle.n_fp_flagged || 0;
+    if (window.lcRenderFlagToggle) window.lcRenderFlagToggle(chart);
     // The v2 merge is when ZTF science flux actually arrives — re-evaluate
     // whether Sci is usable for this object (fall back to Diff if not).
     updateSourceAvailability(chart);

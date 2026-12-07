@@ -83,6 +83,10 @@ class SurveyConfig:
     # from the header and no reconstruction is needed.
     stamp_full_size: int | None = None
     detector_shape: tuple[int, int] | None = None
+    # Does a forced-photometry quality-flag list exist for this survey?
+    # See services/fp_flags.py. LSST only today; a ZTF list would flip this
+    # and need no other change.
+    fp_flags_enabled: bool = False
 
     # LEGACY-DB BEGIN (delete through LEGACY-DB END) — the
     # pre-multisurvey ZTF classifier/probability database, read only when the
@@ -252,6 +256,7 @@ SURVEY_CONFIG: dict[str, SurveyConfig] = {
             "https://api-lsst.alerce.online/probability_api/probability"
             "?survey_id=lsst&oid={oid}"
         ),
+        fp_flags_enabled=True,
         bands=("u", "g", "r", "i", "z", "y"),
         default_classifier="stamp_classifier_rubin_beta_20260421",
         has_forced_phot=True,

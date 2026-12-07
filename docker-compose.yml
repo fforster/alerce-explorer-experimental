@@ -28,6 +28,10 @@ services:
       # onto ./logs/analytics on the host.
       ANALYTICS_ENABLED: ${ANALYTICS_ENABLED:-0}
       ANALYTICS_IP_SALT: ${ANALYTICS_IP_SALT:-}
+      # Forced-photometry quality flags (services/fp_flags.py). Unset or
+      # pointing at a missing file ⇒ nothing is flagged and no UI appears, so
+      # this is safe to leave on even before the artifact is copied over.
+      FP_FLAGS_PATH: ${FP_FLAGS_PATH:-/app/data/fp_flags.bin.gz}
     expose:
       - "8000"              # internal only — no `ports:`, never hits the host
     volumes:
@@ -38,6 +42,11 @@ services:
       # One-time on the host before the first `up`, so the non-root appuser
       # (uid 10001) can write:  mkdir -p logs && sudo chown -R 10001:10001 logs
       - ./logs:/app/logs
+      # The forced-photometry flag artifact (~2 MB), mounted READ-ONLY rather
+      # than baked into the image so refreshing it is an scp, not a rebuild.
+      # Built with scripts/build_fp_flags.py; see DEPLOY.md. The directory may
+      # be empty — the app degrades to "nothing flagged".
+      - ./data:/app/data:ro
 
   caddy:
     image: caddy:2

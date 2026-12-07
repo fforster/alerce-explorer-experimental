@@ -858,3 +858,66 @@ def test_gp_bundle_clamps_a_hand_edited_dr_radius(monkeypatch):
         dr_radius=9999.0,
     ))
     assert seen["dr_calls"][0][2] == 60.0
+
+
+# --- forced-photometry quality flags (services/fp_flags.py) -----------------
+
+#: normalize_lsst reads the band letter from each record's own band_map, the
+#: way the forced-photometry endpoint ships it.
+_BAND_MAP = {"1": "g", "2": "r", "3": "i", "4": "z", "5": "y", "6": "u"}
+
+
+def _fp_bundle_with_flags():
+    """A shape_lightcurve payload with one clean and one flagged FP point."""
+    from src.services.lightcurve import shape_lightcurve
+
+    raw = {"detections": []}
+    fp = [
+        {"mjd": 60000.0, "band": 2, "band_map": _BAND_MAP, "psfFlux": 100.0,
+         "psfFluxErr": 5.0, "measurement_id": 111, "ra": 150.0, "dec": 2.0},
+        {"mjd": 60001.0, "band": 2, "band_map": _BAND_MAP, "psfFlux": 200.0,
+         "psfFluxErr": 5.0, "measurement_id": 222, "ra": 150.0, "dec": 2.0},
+    ]
+    return shape_lightcurve(
+        raw, survey="lsst", fp_raw=fp, fp_flag_steps={"222": 4},
+        fp_flag_labels={4: "near the CCD edge"},
+    )
+
+
+def test_flag_step_rides_through_to_the_client():
+    b = _fp_bundle_with_flags()
+    pts = [p for band in b["forced_phot_bands"] for p in band["points"]]
+    assert {p["identifier"]: p["flag_step"] for p in pts} == {"111": None, "222": 4}
+    assert b["n_fp_flagged"] == 1
+    assert b["fp_flag_labels"] == {"4": "near the CCD edge"}
+
+
+def test_flagged_points_are_kept_not_dropped():
+    """The whole design is show-and-mark; dropping them server-side would make
+    the point count change silently."""
+    b = _fp_bundle_with_flags()
+    assert b["n_fp"] == 2
+
+
+def test_flagged_points_are_excluded_from_the_gp_input():
+    """The one place the exclusion happens — and therefore what keeps bad
+    photometry out of the colour panel too, since that derives from the GP."""
+    from src.services.lightcurve import _iter_band_points
+
+    b = _fp_bundle_with_flags()
+    got = list(_iter_band_points(b, "lsst", "forced_phot_bands", "flux", "e_flux"))
+    assert [row[2] for row in got] == [60000.0]
+
+
+def test_unflagged_bundle_feeds_every_point_to_the_gp():
+    from src.services.lightcurve import _iter_band_points, shape_lightcurve
+
+    b = shape_lightcurve(
+        {"detections": []}, survey="lsst",
+        fp_raw=[{"mjd": 60000.0, "band": 2, "band_map": _BAND_MAP,
+                 "psfFlux": 100.0, "psfFluxErr": 5.0,
+                 "measurement_id": 111, "ra": 150.0, "dec": 2.0}],
+    )
+    got = list(_iter_band_points(b, "lsst", "forced_phot_bands", "flux", "e_flux"))
+    assert len(got) == 1
+    assert b["n_fp_flagged"] == 0
