@@ -1023,25 +1023,23 @@
     // wait for ensureGpLoaded to fetch the right variant — spinner meanwhile.
     if (chart.$lcGpKey !== gpDesiredKey(chart)) return [];
     const folded = !!gp.folded;
-    // Group all GP curves under the primary survey's overlay header (a pooled
-    // band has no single survey), matching how SPM/FLEET/TDE present.
+    // Every GP curve sits under the primary survey's overlay header: a band
+    // is pooled across the surveys that have it, so it belongs to no single
+    // telescope. Same presentation as SPM/FLEET/TDE.
     //
-    // A PER-SURVEY grid is the exception: a folded difference fit aligns each
-    // survey's reference level, fits the pool once, and hands back one copy
-    // of each band's curve per survey, each on its own level (see
-    // lightcurve.py::_fit_cross_survey_aligned). Those copies each belong to
-    // one telescope, so they are stamped with it — which puts each under its
-    // own legend header, keeps the (survey, kind, label) visibility memory
-    // from colliding on two "GP g" rows, and gives each curve the offset of
-    // the points it actually sits on.
+    // The OFFSET is a different question, because in difference mode a Δ is
+    // keyed per (survey, band) (trap #5) and the curve has to move with the
+    // points it was fitted on. A folded difference fit aligns the surveys'
+    // reference levels and comes back on one of them, named in
+    // `align_survey` — so that is the pair to look the offset up for. Without
+    // it (every other fit) the primary survey's Δ applies.
     const survey = chart.$lcSurvey || "";
-    const perSurvey = !!gp.per_survey_grid;
     const traces = [];
     for (const g of gp.grid) {
       const band = g.band || "";
-      const traceSurvey = perSurvey ? (g.survey || survey) : survey;
+      const traceSurvey = survey;
       const extMag = (extByBand || {})[band] || 0;
-      const offsetMag = offsetFor(band, perSurvey ? g.survey : undefined);
+      const offsetMag = offsetFor(band, g.align_survey || undefined);
       const color = BAND_COLORS[band] || BAND_COLORS.unknown;
       const mean = gpCycles(
         gpProjectFlux(g.flux_mean, g.mjd, axisMode, sourceMode, distMod, extMag, offsetMag), folded);
@@ -1124,12 +1122,15 @@
     // the band has no entry.
     const survey = chart.$lcSurvey || "";
     const sourceMode = chart.$lcSource;
-    // Overlays take the PRIMARY survey's Δ. The parametric fits are derived
-    // from the primary survey's features, and a GP band is pooled across
-    // surveys (trap #14) and already drawn under the primary survey's legend
-    // header — so in difference mode, where the two surveys' g no longer sit
-    // at the same height, a pooled curve sits with the primary one. A caller
-    // with a genuinely per-survey trace passes its own survey.
+    // Overlays take the PRIMARY survey's Δ by default. The parametric fits
+    // are derived from the primary survey's features, and a GP band is pooled
+    // across surveys (trap #14) and already drawn under the primary survey's
+    // legend header — so in difference mode, where the two surveys' g no
+    // longer sit at the same height, a pooled curve sits with the primary
+    // one. A caller whose curve is on a KNOWN survey's level passes that
+    // survey: a folded difference GP is aligned onto one survey's frame and
+    // names it, which for a band the primary lacks (LSST u/z/y under a ZTF
+    // primary) is the only Δ that exists.
     const offsetFor = (band, bandSurvey) => offsetLookup(
       offsetMap, bandSurvey === undefined ? survey : bandSurvey, band, sourceMode);
     let traces = [];
@@ -3394,8 +3395,8 @@
   // "aligned across LSST/ZTF (g −33 nJy, r +1.2e5…)" — what was subtracted
   // from each survey's difference flux before the joint fit, which is an
   // estimate of how far apart the two surveys' reference images are. Only
-  // the non-zero shifts are listed: the band's best-sampled survey is the
-  // frame everything else moved onto, so its own shift is 0 by construction.
+  // the non-zero shifts are listed: the band is kept in one survey's frame
+  // and that survey's own shift is 0 by construction.
   function describeAlignment(gp) {
     const by = gp.align_by_survey || {};
     // nJy spans a few to 10^9, so 3 significant figures with an exponent

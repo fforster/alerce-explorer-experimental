@@ -126,10 +126,8 @@
     // `byName` would silently keep whichever entry came last, so take one
     // survey's copies. The covariances are the joint fit's and a level shift
     // does not change them, so any single survey is internally consistent.
-    const only = gp.per_survey_grid ? (gp.cov_survey || "") : null;
     const bandsAll = gp.grid
       .filter((g) => g && isFinite(g.lambda_eff) && Array.isArray(g.mjd) && g.mjd.length)
-      .filter((g) => only === null || g.survey === only)
       .sort((a, b) => a.lambda_eff - b.lambda_eff);
     const bands = bandsAll.filter((g) => lcBandVisible(lcChart, g.band));
     if (bands.length < 2) return null;

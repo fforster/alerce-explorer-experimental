@@ -749,7 +749,6 @@ async def get_lc_gp_bundle(
             per_band_scale=use_science,
             kernel=kernel,
         )
-        result["per_survey_grid"] = False
     result["oid"] = oid
     result["science"] = use_science
     result["dr"] = use_dr
@@ -786,14 +785,15 @@ async def _fit_cross_survey_aligned(
     has almost no curve to recover. So each (survey, band) series is shifted
     onto a common level first and ONE fit runs over the pool.
 
-    The shift is the difference of medians against the band's best-sampled
-    survey, which keeps that survey's own frame (and so the zero-anchored
-    standardization's meaning — `per_band_scale=False` pins the mean at 0 and
-    divides by the pooled RMS about zero). A median over a folded cycle
-    estimates the level without being dragged by eclipse depth or a flare the
-    way a mean would be; it is only as good as the phase coverage behind it,
-    which is why the best-sampled survey is the one everything else moves to
-    rather than the other way round.
+    The shift is a difference of medians, taken against whichever survey's
+    frame the band is kept in, so the pooled band stays on a real survey's
+    level (and so the zero-anchored standardization keeps its meaning —
+    `per_band_scale=False` pins the mean at 0 and divides by the pooled RMS
+    about zero). A median over a folded cycle estimates the level without
+    being dragged by eclipse depth or a flare the way a mean would be; it is
+    only as good as the phase coverage behind it, and it is computed for both
+    surveys either way, so the frame choice moves the pair bodily up or down
+    rather than changing how well they are brought together.
 
     For a TRANSIENT the two medians already agree, so the shifts come out
     near zero and this is close to a no-op — which is the point: the
@@ -808,12 +808,22 @@ async def _fit_cross_survey_aligned(
     a contradiction at a fixed coordinate — and in SCIENCE flux there is no
     reference at all.
 
-    The grid is expanded back out to one entry per (survey, band): the same
-    curve, each copy carrying its own survey's level and `survey` field, so
-    the client draws it on the points it belongs to. `flux_std` is shared,
-    because a shift does not change the posterior spread.
+    Once aligned, the surveys are **one band**, and the grid says so: one
+    curve per band letter, not one per (survey, band). The fit already pools
+    them — splitting the *output* back out was drawing the same posterior
+    twice at two levels, which is a reference step the alignment exists to
+    remove, put back on screen as two curves. It also doubled the legend and
+    left the colour panel picking between duplicate band names.
+
+    Each curve is therefore emitted in exactly one survey's frame, named in
+    `align_survey`, and `_assemble_gp_series_aligned` chooses that frame as
+    the **primary survey wherever it has the band** — because the client gives
+    a merged curve the offset of a (survey, band) pair (trap #5), and the pair
+    it can always resolve is the primary's. A band the primary does not have
+    (LSST u/z/y under a ZTF primary) is in its own survey's frame, which is
+    also the only offset that exists for it.
     """
-    groups, offsets = _assemble_gp_series_aligned(sources)
+    groups, offsets, frames = _assemble_gp_series_aligned(sources, primary=primary)
     if not groups:
         return gp_service._unavailable(
             "No difference photometry available for a folded fit.", kernel
@@ -825,51 +835,36 @@ async def _fit_cross_survey_aligned(
     if not fit.get("available") or not fit.get("grid"):
         return fit
 
-    # Expand: one curve per (survey, band), each put back on its own level.
-    grid: list[dict[str, Any]] = []
+    # One curve per band, each already sitting on its frame survey's level —
+    # the frame had shift 0, so there is nothing to add back. Naming the frame
+    # is what lets the client pick the right offset for the curve.
     for g in fit["grid"]:
-        per_survey = offsets.get(g["band"]) or {}
-        for name in sorted(per_survey, key=lambda n: (n != primary, n)):
-            shift = per_survey[name]
-            grid.append({
-                **g,
-                "survey": name,
-                "surveys": [name],
-                "flux_mean": [v + shift for v in g["flux_mean"]],
-                "align_offset": shift,
-            })
-    fit["grid"] = grid
-    fit["per_survey_grid"] = True
+        g["align_survey"] = frames.get(g["band"], primary)
+        g["align_offsets"] = offsets.get(g["band"], {})
     fit["aligned"] = True
     fit["align_by_survey"] = offsets
     fit["surveys"] = sorted({n for o in offsets.values() for n in o})
-    # The colour panel keys its bands by NAME and would silently keep whichever
-    # duplicate came last, so point it at one survey's copies. The covariances
-    # are the joint fit's and a shift does not change them, so any choice is
-    # internally consistent; take the survey contributing the most bands, since
-    # the panel's whole output is colours BETWEEN bands (under a ZTF primary
-    # the primary offers gri — two colours — where LSST offers ugrizy, five).
-    counts: dict[str, int] = {}
-    for g in grid:
-        counts[g["survey"]] = counts.get(g["survey"], 0) + 1
-    fit["cov_survey"] = max(
-        counts, key=lambda n: (counts[n], n == primary), default=primary
-    )
-    fit["n_bands"] = len(grid)
     return fit
 
 
 def _assemble_gp_series_aligned(
-    sources: list[tuple[str, dict[str, Any]]]
-) -> tuple[list[dict[str, Any]], dict[str, dict[str, float]]]:
+    sources: list[tuple[str, dict[str, Any]]], *, primary: str
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, float]],
+           dict[str, str]]:
     """`_assemble_gp_series` for difference flux, with each survey's reference
     level removed before the pooling.
 
-    Returns the pooled groups and `{band: {survey: shift}}` — the amount
-    SUBTRACTED from each survey's points, which the caller adds back to the
-    fitted curve so every copy lands on the photometry it describes. The
-    band's best-sampled survey gets 0 by construction: everything else moves
-    onto its frame. See `_fit_cross_survey_aligned` for why.
+    Returns the pooled groups, `{band: {survey: shift}}` — the amount
+    SUBTRACTED from each survey's points — and `{band: frame survey}`, the
+    survey whose level each pooled band ended up on (its own shift is 0 by
+    construction, and the fitted curve comes back on that level).
+
+    The frame is the **primary survey** for every band it has, and the band's
+    own survey otherwise. The alignment is a difference of medians either way,
+    so the frame does not change how well the surveys are brought together —
+    it only decides which level survives, and that has to be a level the
+    client can look an offset up for (see `_fit_cross_survey_aligned`). Where
+    the primary has no such band there is exactly one candidate anyway.
     """
     # (band, survey) -> rows, plus the per-survey central wavelength.
     cells: dict[tuple[str, str], dict[str, Any]] = {}
@@ -893,12 +888,17 @@ def _assemble_gp_series_aligned(
 
     groups: list[dict[str, Any]] = []
     offsets: dict[str, dict[str, float]] = {}
+    frames: dict[str, str] = {}
     for name, surveys in bands.items():
-        # The frame is the best-sampled survey's: it has the phase coverage
-        # that makes its median a trustworthy level, and leaving it unmoved
-        # keeps the pooled band on the scale most of its points are already on.
-        ref = max(surveys, key=lambda sv: len(cells[(name, sv)]["flux"]))
+        # Prefer the primary survey's frame; fall back to the best-sampled
+        # one, whose phase coverage makes its median the most trustworthy
+        # level available when the primary does not have this band at all.
+        ref = (
+            primary if primary in surveys
+            else max(surveys, key=lambda sv: len(cells[(name, sv)]["flux"]))
+        )
         ref_level = float(median(cells[(name, ref)]["flux"]))
+        frames[name] = ref
         g = {"band": name, "mjd": [], "flux": [], "eflux": []}
         wl: dict[str, float] = {}
         offsets[name] = {}
@@ -916,7 +916,7 @@ def _assemble_gp_series_aligned(
         g["surveys"] = sorted(wl)
         g["lambda_eff"] = sum(wl.values()) / len(wl)
         groups.append(g)
-    return groups, offsets
+    return groups, offsets, frames
 
 
 # --------------------------------------------------------------------------
