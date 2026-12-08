@@ -609,7 +609,8 @@
     if (display) {
       const cands = panel.$pgCands || [];
       const tag = idx >= 0
-        ? ` \u00b7 #${idx + 1} ${describeCandidate(cands[idx])}` : "";
+        ? ` \u00b7 #${idx + 1} ${describeCandidate(cands[idx])}`
+        : (isAltPeriod(panel, period) ? " \u00b7 alt" : "");
       display.textContent = `P = ${period.toPrecision(10)} d${tag}`;
     }
     // Move the dashed vertical reference line.
@@ -1184,6 +1185,19 @@
     return -1;
   }
 
+  // Is this period the ranked alternative? It needs asking separately
+  // because `alt_period` is NOT one of the candidate rows, and measurably so:
+  // on ZTF17aaansag fastperiod reports alt_period = 1.4578180604818507, which
+  // is 2 x candidates[0].period to the last bit, while the independently
+  // FITTED 2P candidate is 1.4578181264316856 \u2014 4.5e-8 apart. Same physical
+  // period, two different numbers, so neither may be labelled as the other.
+  // (By contrast `period` and candidates[0].period agree to 6e-11 and do
+  // match, which is why the panel opens on "#1".)
+  function isAltPeriod(panel, period) {
+    const alt = parseFloat(panel.dataset.pgAltPeriod);
+    return alt > 0 && Math.abs(alt - period) <= CAND_EPS * period;
+  }
+
   // "fourier K=2" / "box1" \u2014 the model fastperiod ranked a candidate by.
   function describeCandidate(c) {
     if (!c) return "";
@@ -1220,17 +1234,26 @@
     const cur = parseInt(panel.dataset.pgCandIndex, 10);
     const on = isFinite(cur);
     const label = panel.querySelector("[data-pg-rank]");
+    const atAlt = !on && isAltPeriod(panel, parseFloat(panel.dataset.pgSelectedPeriod));
     if (label) {
-      label.textContent = on
-        ? `#${cur + 1}/${cands.length}` : `\u2014/${cands.length}`;
+      label.textContent = on ? `#${cur + 1}/${cands.length}`
+        : (atAlt ? `alt/${cands.length}` : `\u2014/${cands.length}`);
       label.title = on
         ? `Ranked candidate ${cur + 1} of ${cands.length} `
           + `(${describeCandidate(cands[cur])}, score `
           + `${Number(cands[cur].score).toPrecision(4)}). Best-ranked first; `
           + `step with the arrows.`
-        : `The folded period is off the ranked list (\u00d72, \u00f72 or manual `
-          + `entry). ${cands.length} candidates available \u2014 either arrow `
-          + `returns to #1, the best-ranked.`;
+        : (atAlt
+          // Saying "off the list" here would be true but useless: the user
+          // knows they pressed alt. Naming the position is the information.
+          ? `Folded at the ranked alternative, which fastperiod reports `
+            + `separately from the ${cands.length} candidates (it is the `
+            + `doubling of the chosen period, not the independently fitted `
+            + `one, so the two differ in the 8th digit). Either arrow steps `
+            + `into the list at #1.`
+          : `The folded period is off the ranked list (\u00d72, \u00f72 or manual `
+            + `entry). ${cands.length} candidates available \u2014 either arrow `
+            + `returns to #1, the best-ranked.`);
     }
     const prev = panel.querySelector("[data-pg-prev]");
     const next = panel.querySelector("[data-pg-next]");
@@ -1494,6 +1517,6 @@
     // selection path goes through, so it is where the rank is resolved and
     // the only place a test can reach an OFF-list period.
     setCandidates, candIndexFor, stepCandidate, peakToCandidate,
-    describeCandidate, selectPeriod,
+    describeCandidate, selectPeriod, isAltPeriod,
   };
 })();

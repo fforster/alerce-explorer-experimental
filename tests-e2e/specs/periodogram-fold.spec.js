@@ -149,6 +149,16 @@ test("the candidate stepper walks the ranking and gets back to the best period",
   await panel.locator("[data-pg-double]").click();
   await expect(rank).toHaveText(/^—\//);
 
+  // `alt` is beside the list, not in it (fastperiod reports alt_period as the
+  // doubling of the chosen period, ~5e-8 from the fitted 2P candidate), so it
+  // is NAMED rather than dismissed as off-list — and it is still not a dead
+  // end: the next arrow press below walks straight back into the ranking.
+  const alt = panel.locator("[data-pg-alt]");
+  if (await alt.isVisible()) {
+    await alt.click();
+    await expect(rank).toHaveText(/^alt\//);
+  }
+
   // …and one arrow press comes back to the best period, with no recompute.
   await panel.locator("[data-pg-prev]").click();
   await expect(rank).toHaveText(/^#1\//);

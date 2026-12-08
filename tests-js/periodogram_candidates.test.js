@@ -210,6 +210,71 @@ describe("the readout", () => {
   });
 });
 
+describe("the ranked alternative sits BESIDE the list, not in it", () => {
+  // Measured on ZTF17aaansag: fastperiod reports alt_period as 2 x
+  // candidates[0].period to the last bit, while the independently FITTED 2P
+  // candidate differs at 4.5e-8. Same physical period, two numbers. These are
+  // those real values, so a future tolerance change has to argue with data.
+  const BEST = 0.7289090302409253;
+  const FITTED_2P = 1.4578181264316856;
+  const ALT = 1.4578180604818507;           // === BEST * 2
+
+  const LIVE = [
+    { rank: 0, period: BEST, score: 48000, model: "full", K: 6, y: 0.5 },
+    { rank: 1, period: FITTED_2P, score: 47900, model: "full", K: 16, y: 0.4 },
+  ];
+
+  test("alt_period really is 2x the best, and really is not the 2P candidate", () => {
+    expect(ALT).toBe(BEST * 2);
+    expect(Math.abs(ALT - FITTED_2P) / ALT).toBeGreaterThan(1e-8);
+    expect(Math.abs(ALT - FITTED_2P) / ALT).toBeLessThan(1e-6);
+  });
+
+  test("so it does not resolve to a rank \u2014 widening the tolerance would lie", () => {
+    T.setCandidates(F.panel, LIVE);
+    expect(T.candIndexFor(F.panel, ALT)).toBe(-1);
+  });
+
+  test("and is named `alt/n` rather than dismissed as off-list", () => {
+    F.panel.dataset.pgAltPeriod = String(ALT);
+    T.setCandidates(F.panel, LIVE);
+    T.selectPeriod(F.canvas, ALT);
+    expect(F.rank.textContent).toBe("alt/2");
+    expect(F.display.textContent).toBe("P = 1.457818060 d \u00b7 alt");
+    expect(F.rank.title).toContain("8th digit");
+  });
+
+  test("x2 / manual entry elsewhere still reads \u2014/n, not alt", () => {
+    F.panel.dataset.pgAltPeriod = String(ALT);
+    T.setCandidates(F.panel, LIVE);
+    T.selectPeriod(F.canvas, 0.123);
+    expect(F.rank.textContent).toBe("\u2014/2");
+    expect(F.display.textContent).not.toContain("alt");
+  });
+
+  test("either arrow steps from alt into the list at #1", () => {
+    F.panel.dataset.pgAltPeriod = String(ALT);
+    T.setCandidates(F.panel, LIVE);
+    for (const delta of [+1, -1]) {
+      T.selectPeriod(F.canvas, ALT);
+      expect(F.rank.textContent).toBe("alt/2");
+      T.stepCandidate(F.panel, delta);
+      expect(F.rank.textContent).toBe("#1/2");
+      expect(F.panel.dataset.pgSelectedPeriod).toBe(String(BEST));
+    }
+  });
+
+  test("isAltPeriod is false with no alternative on the panel", () => {
+    expect(T.isAltPeriod(F.panel, 1.4578180604818507)).toBe(false);
+  });
+
+  test("the reported period and candidate #1 DO match, so the panel opens on #1", () => {
+    // 6e-11 apart on real data: inside the tolerance, unlike the alt gap.
+    T.setCandidates(F.panel, LIVE);
+    expect(T.candIndexFor(F.panel, 0.728909030197605)).toBe(0);
+  });
+});
+
 describe("peakToCandidate", () => {
   test("gives the fallback engine's peaks the server's candidate shape", () => {
     // One list on both engines is what keeps the stepper, the ✕ markers and
