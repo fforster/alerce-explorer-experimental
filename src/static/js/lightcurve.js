@@ -539,6 +539,25 @@
     return sourceMode === "diff" ? `${survey || ""}:${band}` : band;
   }
 
+  // Read a band's Δ out of the map, with the fallback the OVERLAYS need.
+  //
+  // Overlay traces are stamped with the primary survey, but a GP band is
+  // pooled across surveys (trap #14), so under a ZTF primary the LSST-only
+  // u/z/y have no `ztf:` entry at all. Returning 0 there would drop those
+  // curves at the chart's zero line, among bands they have nothing to do
+  // with, while their own detections sat somewhere else entirely — so any
+  // survey that HAS the band is a better answer than none. Detections never
+  // reach the fallback: their own (survey, band) is always in the map.
+  function offsetLookup(offsetMap, survey, band, sourceMode) {
+    if (!offsetMap) return 0;
+    const direct = offsetMap.get(offsetKeyFor(survey, band, sourceMode));
+    if (direct != null) return direct;
+    for (const [key, d] of offsetMap) {
+      if (key.endsWith(":" + band)) return d;
+    }
+    return 0;
+  }
+
   function projectPoint(p, axisMode, sourceMode, distMod, extMag, offsetMag) {
     // Mag mode deliberately keeps |difference flux|. A negative difference has
     // no AB magnitude at all, and ZTF's own `magpsf` IS the magnitude of the
@@ -1100,9 +1119,8 @@
     // header — so in difference mode, where the two surveys' g no longer sit
     // at the same height, a pooled curve sits with the primary one. A caller
     // with a genuinely per-survey trace passes its own survey.
-    const offsetFor = (band, bandSurvey) =>
-      (offsetMap && offsetMap.get(
-        offsetKeyFor(bandSurvey === undefined ? survey : bandSurvey, band, sourceMode))) || 0;
+    const offsetFor = (band, bandSurvey) => offsetLookup(
+      offsetMap, bandSurvey === undefined ? survey : bandSurvey, band, sourceMode);
     let traces = [];
     if (key === "spm") traces = computeSPMTraces(fits, bands, axisMode, sourceMode, distMod, extByBand, foldPeriod, offsetFor);
     else if (key === "fleet") traces = computeFleetTraces(fits, bands, fpBands, axisMode, sourceMode, distMod, extByBand, foldPeriod, offsetFor);
@@ -3600,7 +3618,7 @@
     isFlagged, countFlaggedRows,
     // Per-band Offset: which arithmetic the current axis uses, the Δ map
     // itself, and the legend's formatting of it.
-    offsetIsAdditive, offsetKeyFor, computeOffsetMap, robustFluxScale,
-    formatOffsetDelta,
+    offsetIsAdditive, offsetKeyFor, offsetLookup, computeOffsetMap,
+    robustFluxScale, formatOffsetDelta,
   };
 })();

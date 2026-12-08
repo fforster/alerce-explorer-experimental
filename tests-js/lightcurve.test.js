@@ -283,6 +283,22 @@ describe("computeOffsetMap — cross-survey bands in difference mode", () => {
     expect(m.has("lsst:g")).toBe(false);
   });
 
+  test("a band the primary survey does not observe still finds a Δ", () => {
+    // Overlays look up the PRIMARY survey's Δ, but a GP band is pooled
+    // across surveys, and under a ZTF primary the LSST-only u/z/y have no
+    // ztf: entry at all. Falling through to 0 would drop those curves at
+    // the chart's zero line while their own detections sat elsewhere.
+    const m = new Map([["ztf:g", 1], ["lsst:g", 2], ["lsst:z", 7]]);
+    expect(T.offsetLookup(m, "ztf", "g", "diff")).toBe(1);  // primary wins
+    expect(T.offsetLookup(m, "ztf", "z", "diff")).toBe(7);  // z → LSST's
+    // A band nobody observed, and a missing map, are still 0 rather than
+    // undefined — the projectors treat Δ as a number unconditionally.
+    expect(T.offsetLookup(m, "ztf", "q", "diff")).toBe(0);
+    expect(T.offsetLookup(null, "ztf", "g", "diff")).toBe(0);
+    // Science mode keys by band alone, so there is nothing to fall back to.
+    expect(T.offsetLookup(new Map([["g", 3]]), "ztf", "g", "sci")).toBe(3);
+  });
+
   test("the key follows the SOURCE, not the axis", () => {
     // The reference is a property of the photometry, so Diff × Mag splits
     // by survey too even though its offset is still a magnitude.
