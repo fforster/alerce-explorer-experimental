@@ -59,7 +59,10 @@ Fourier and box model fits penalised by parameter count. The reported period
 is therefore **often not the tallest peak** — on a detached eclipsing binary
 the tallest peak is usually at half the true period — so the ranked
 candidates are drawn on the curve as the explanation, each one clickable,
-alongside the alternative in the P/2–P–2P family. Detections feed it by
+alongside the alternative in the P/2–P–2P family. A `‹ #k/n ›` stepper
+walks that ranking, best first, so every period the panel offers — `alt`
+included — is a position in one list rather than a one-way jump, and
+getting back to the best period never needs a recompute. Detections feed it by
 default; **+FP** adds forced photometry, and points that failed the
 lsst-real quality criteria are never used. Each (survey, band) is its own
 channel, so ZTF g and LSST g are not pooled here the way the GP pools them.

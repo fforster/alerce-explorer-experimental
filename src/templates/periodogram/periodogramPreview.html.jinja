@@ -46,7 +46,13 @@
       <ul class="tw-space-y-0.5 tw-mb-3 tw-list-disc tw-list-inside tw-text-text-secondary">
         <li><strong class="tw-text-blue-400">— blue</strong> the harmonic periodogram; score is the fractional χ² reduction, in [0, 1]. Long curves are thinned for drawing only — the key says when, and the status line reports how many frequencies were actually scanned.</li>
         <li><strong class="tw-text-violet-400">— violet</strong> the eclipse channel, drawn only when it ran. The key says so when it didn't.</li>
-        <li><strong class="tw-text-blue-300">★ alternative</strong> — <span class="mono">alt_period</span>, the ranked runner-up in the P/2–P–2P family. The <strong class="tw-text-text-primary">alt</strong> button folds there. <strong class="tw-text-text-primary">×2 / ÷2</strong> remain as unconstrained manual moves to anywhere.</li>
+        <li><strong class="tw-text-blue-300">★ alternative</strong> — <span class="mono">alt_period</span>, the ranked runner-up in the P/2–P–2P family. The <strong class="tw-text-text-primary">alt</strong> button folds there.</li>
+      </ul>
+      <div class="tw-font-semibold tw-mb-1">Moving between periods</div>
+      <ul class="tw-space-y-0.5 tw-mb-3 tw-list-disc tw-list-inside tw-text-text-secondary">
+        <li><strong class="tw-text-text-primary">‹ #k/n ›</strong> walks the ranked candidate list, best first, and the readout names the model each one was ranked by (<span class="mono">fourier K=2</span>, <span class="mono">box1</span>, …). This is how you get <em>back</em>: every candidate, <span class="mono">alt</span> included, is a position in one list, so no choice the panel offers is a dead end and nothing needs recomputing to undo.</li>
+        <li>It steps in <strong class="tw-text-text-primary">rank order, not period order</strong> — ‹ means “better fit”, not “shorter period”. The x axis is where period order lives.</li>
+        <li><strong class="tw-text-text-primary">×2 / ÷2</strong> and typing into <span class="mono">P (d)</span> are unconstrained moves to anywhere, so they usually land <em>off</em> the list; the label then reads <span class="mono">—/n</span> and either arrow returns to <span class="mono">#1</span>. A value landing a hair from a candidate is not reported as that candidate: its fitted period is its own number, not twice another’s.</li>
         <li>Reference lines: <strong class="tw-text-red-400">red dashed</strong> = selected period; <strong class="tw-text-yellow-500">amber dotted "Pipeline"</strong> = <span class="mono">Multiband_period</span> from the ZTF feature table, when there is one.</li>
       </ul>
       <div class="tw-font-semibold tw-mb-1">Inputs</div>
@@ -167,9 +173,10 @@
      Chart.js legend because the panel is vertically cramped — and because it
      can state an ABSENCE ("eclipse channel: not run"), which a legend can't. #}
   <div data-pg-key class="tw-text-[10px] tw-text-text-muted tw-font-mono tw-mt-1 tw-truncate"
-    title="— blue: the harmonic periodogram · ✕ red: ranked candidates, click one to fold · ★ blue: fastperiod's alternative in the P/2–P–2P family · — violet: the eclipse (dip-event) channel, drawn only when it ran."></div>
+    title="— blue: the harmonic periodogram · ✕ red: ranked candidates, click one to fold (or walk them with ‹ / ›) · ★ blue: fastperiod's alternative in the P/2–P–2P family · — violet: the eclipse (dip-event) channel, drawn only when it ran."></div>
 
-  {# Period-selection row: manual entry + ×2/÷2/Unfold + readout. #}
+  {# Period-selection row: manual entry + candidate stepper + ×2/÷2/Unfold
+     + readout. #}
   <div class="tw-flex tw-flex-wrap tw-items-center tw-gap-1.5 tw-text-[11px] tw-mt-2">
     <label class="tw-inline-flex tw-items-center tw-gap-1 tw-text-text-muted"
       title="Manual period entry (days). Type a value and press Enter (or hit Apply) to fold at that period. Auto-filled when you click a peak.">
@@ -189,11 +196,29 @@
       data-pg-alt
       class="tw-hidden tw-px-1.5 tw-py-0.5 tw-text-[11px] tw-border tw-border-border tw-rounded tw-bg-bg-secondary tw-text-text-primary hover:tw-bg-bg-tertiary"
     >alt</button>
+    {# Walk the ranked candidate list. Hidden until a run produces at least
+       two candidates (paintStepper); the label reads "#1/18", or "—/18"
+       once ×2 / ÷2 / manual entry has moved the fold off the list. #}
+    <span data-pg-step class="tw-hidden tw-inline-flex tw-items-center tw-gap-0.5">
+      <button
+        type="button"
+        data-pg-prev
+        class="tw-px-1.5 tw-py-0.5 tw-text-[11px] tw-border tw-border-border tw-rounded tw-bg-bg-secondary tw-text-text-primary hover:tw-bg-bg-tertiary disabled:tw-opacity-40 disabled:tw-cursor-default"
+        title="Fold at the next BETTER-ranked candidate period. Ranking is by model fit, not by peak height, so this walks towards the period the search preferred."
+      >&lsaquo;</button>
+      <span data-pg-rank class="tw-px-1 tw-font-mono tw-text-[10px] tw-text-text-muted tw-tabular-nums"></span>
+      <button
+        type="button"
+        data-pg-next
+        class="tw-px-1.5 tw-py-0.5 tw-text-[11px] tw-border tw-border-border tw-rounded tw-bg-bg-secondary tw-text-text-primary hover:tw-bg-bg-tertiary disabled:tw-opacity-40 disabled:tw-cursor-default"
+        title="Fold at the next WORSE-ranked candidate period. From an off-list period (after ×2, ÷2 or manual entry) either arrow returns to #1."
+      >&rsaquo;</button>
+    </span>
     <button
       type="button"
       data-pg-double
       class="tw-px-1.5 tw-py-0.5 tw-text-[11px] tw-border tw-border-border tw-rounded tw-bg-bg-secondary tw-text-text-muted hover:tw-text-text-primary"
-      title="Double the currently selected period and re-fold. An unconstrained manual move — unlike the alt button, which folds at a candidate the search actually evaluated and ranked second."
+      title="Double the currently selected period and re-fold. An unconstrained manual move, so it usually lands off the ranked list — unlike ‹ / › and alt, which fold at candidates the search actually evaluated. Either arrow brings you back."
     >×2</button>
     <button
       type="button"
@@ -208,6 +233,6 @@
       title="Return the main light curve to its MJD axis (cancel folding)."
     >Unfold</button>
     <span data-pg-display class="tw-text-accent tw-font-mono tw-text-[10px]"
-      title="The currently selected period (full precision). Updates whenever you click a peak, type into P (d), or hit ×2 / ÷2."></span>
+      title="The currently selected period (full precision), and its rank in the candidate list when it is one of them. Updates whenever you click a peak, step with ‹ / ›, type into P (d), or hit ×2 / ÷2."></span>
   </div>
 </div>

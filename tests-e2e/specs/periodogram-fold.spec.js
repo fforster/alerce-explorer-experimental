@@ -110,3 +110,49 @@ test("forced photometry is opt-in and never includes flagged points", async ({ p
   // dropped point is never silent.
   await expect(panel.locator("[data-pg-status]")).toContainText("+FP", { timeout: 45_000 });
 });
+
+test("the candidate stepper walks the ranking and gets back to the best period", async ({ page }) => {
+  // The regression this locks: `alt` was a one-way jump, so returning to the
+  // ranked best period needed a full recompute. Engine-agnostic — the server
+  // returns a ranked candidate list and the fallback's top peaks are
+  // normalised into the same shape, so both show the stepper.
+  await openGoldenDetail(page);
+  await waitForLcData(page);
+
+  const panel = await openPanel(page);
+  await narrowRange(panel);
+  await panel.locator("[data-pg-compute]").click();
+  await expectFolded(page);
+
+  const step = panel.locator("[data-pg-step]");
+  const rank = panel.locator("[data-pg-rank]");
+  await expect(step).toBeVisible({ timeout: 45_000 });
+  // The auto-selected period is the RANKED best, so the stepper opens at #1.
+  await expect(rank).toHaveText(/^#1\/\d+$/);
+
+  const best = await page.evaluate((id) =>
+    window.Chart.getChart(document.getElementById(`lc-canvas-${id}`)).$lcPeriod, GOLDEN.oid);
+
+  // At the top of the ranking, "better" is disabled and "worse" is not.
+  await expect(panel.locator("[data-pg-prev]")).toBeDisabled();
+  await expect(panel.locator("[data-pg-next]")).toBeEnabled();
+
+  // Step down the ranking: a different period, and the LC re-folds at it.
+  await panel.locator("[data-pg-next]").click();
+  await expect(rank).toHaveText(/^#2\//);
+  const second = await page.evaluate((id) =>
+    window.Chart.getChart(document.getElementById(`lc-canvas-${id}`)).$lcPeriod, GOLDEN.oid);
+  expect(second).not.toBe(best);
+
+  // ×2 leaves the ranking entirely — the label must admit it rather than
+  // keep claiming #2.
+  await panel.locator("[data-pg-double]").click();
+  await expect(rank).toHaveText(/^—\//);
+
+  // …and one arrow press comes back to the best period, with no recompute.
+  await panel.locator("[data-pg-prev]").click();
+  await expect(rank).toHaveText(/^#1\//);
+  const back = await page.evaluate((id) =>
+    window.Chart.getChart(document.getElementById(`lc-canvas-${id}`)).$lcPeriod, GOLDEN.oid);
+  expect(back).toBe(best);
+});
