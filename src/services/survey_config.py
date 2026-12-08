@@ -60,6 +60,23 @@ class SurveyConfig:
     # (~4746 Å) and LSST g (~4827 Å) come out strongly coupled in a cross-survey
     # joint fit. Approximate effective wavelengths from the survey filter curves.
     band_wavelengths: dict[str, float] = field(default_factory=dict)
+    # Integer channel index handed to fastperiod (services/periodogram.py).
+    # Every (survey, band) pair gets its OWN channel, which is the opposite of
+    # what the GP overlay does with `band_wavelengths` above: the GP's kernel
+    # axis IS wavelength, so pooling ZTF g onto LSST g is the point there,
+    # whereas fastperiod's band index is just a per-channel constant and
+    # amplitude — keeping the telescopes apart lets their zero-points and
+    # systematics differ. fastperiod allows 0..15; codes must be GLOBALLY
+    # unique across surveys (see _assert_band_codes_sane below).
+    band_codes: dict[str, int] = field(default_factory=dict)
+    # Fractional floor applied to DIFFERENCE-flux errors before a period
+    # search, via fastperiod.error_floor(psfFluxErr, scienceFlux, eps): LSST
+    # difference-imaging errors are underestimated at bright science flux and
+    # the library's author recommends the correction for real LSST difference
+    # photometry. None means "trust the quoted errors" — ZTF's e_flux derives
+    # from a magnitude error and has not been validated against this floor.
+    # Config rather than a survey branch, per the rule at the top of this file.
+    diff_error_floor_eps: float | None = None
     extra_params: Callable[[dict[str, object]], dict[str, object]] = lambda p: p
     # Time scale of MJDs returned by this survey's API. LSST alerts carry
     # `midpointMjdTai` (atomic time, currently UTC + 37 s); ZTF MJDs are UTC.
@@ -269,6 +286,8 @@ SURVEY_CONFIG: dict[str, SurveyConfig] = {
             "u": 3671.0, "g": 4827.0, "r": 6223.0,
             "i": 7546.0, "z": 8691.0, "y": 9712.0,
         },
+        band_codes={"u": 0, "g": 1, "r": 2, "i": 3, "z": 4, "y": 5},
+        diff_error_floor_eps=0.02,
         extra_params=_lsst_extra_params,
         mjd_scale="tai",
     ),
@@ -312,6 +331,9 @@ SURVEY_CONFIG: dict[str, SurveyConfig] = {
         has_science_flux=True,
         extinction_r={"g": 3.237, "r": 2.273, "i": 1.684},
         band_wavelengths={"g": 4746.0, "r": 6366.0, "i": 7829.0},
+        # 6..8, not 1..3: ZTF g is its own fastperiod channel, never pooled
+        # onto LSST g. 9..15 are free for a third survey.
+        band_codes={"g": 6, "r": 7, "i": 8},
         extra_params=_ztf_extra_params,
         # ZTF cutouts are 63x63 px carved out of a 3072x3080 CCD *quadrant*
         # (each 6144x6160 CCD is read out as four quadrants). An alert closer
@@ -337,3 +359,53 @@ def SC(survey: str) -> SurveyConfig:
 
 def known_surveys() -> tuple[str, ...]:
     return tuple(SURVEY_CONFIG.keys())
+
+
+#: fastperiod carries at most 16 channels (band indices 0..15).
+BAND_CODE_LIMIT = 16
+
+
+def band_code(survey: str, band: str) -> int | None:
+    """fastperiod channel index for one (survey, band), or None if unmapped.
+
+    None is a real answer — a band with no code simply doesn't enter a period
+    search — so callers drop the channel rather than guessing an index.
+    """
+    return SC(survey).band_codes.get(band)
+
+
+def _assert_band_codes_sane() -> None:
+    """Fail at import if two surveys share a fastperiod channel index, if a
+    code is outside 0..15, or if a configured band has no code.
+
+    Loud on purpose. A reused code would silently pool two telescopes into one
+    fastperiod channel and return a *plausible, wrong* period — the same class
+    of failure as an unsorted array handed to np.searchsorted (trap #21), where
+    the wrong answer is worse than the exception. Adding a third survey is
+    exactly when this fires.
+    """
+    seen: dict[int, str] = {}
+    for name, cfg in SURVEY_CONFIG.items():
+        if not cfg.band_codes:
+            continue
+        for band, code in cfg.band_codes.items():
+            if not isinstance(code, int) or not 0 <= code < BAND_CODE_LIMIT:
+                raise ValueError(
+                    f"{name}:{band} has fastperiod band code {code!r}, "
+                    f"outside 0..{BAND_CODE_LIMIT - 1}"
+                )
+            if code in seen:
+                raise ValueError(
+                    f"fastperiod band code {code} is used by both "
+                    f"{seen[code]} and {name}:{band} — codes must be unique "
+                    "across surveys, or the two would share one channel"
+                )
+            seen[code] = f"{name}:{band}"
+        missing = [b for b in cfg.bands if b not in cfg.band_codes]
+        if missing:
+            raise ValueError(
+                f"{name} has bands with no fastperiod band code: {missing}"
+            )
+
+
+_assert_band_codes_sane()
