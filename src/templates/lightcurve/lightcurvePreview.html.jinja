@@ -48,7 +48,7 @@
         <li><strong class="tw-text-text-primary">Obs ↔ Der</strong> — observed ↔ dereddened (Fitzpatrick 1999, A<sub>λ</sub> = R<sub>λ</sub> × E(B-V) per band; requires E(B-V) &gt; 0)</li>
         <li><strong class="tw-text-text-primary">ZTF DR</strong> — archival ZTF science photometry at this sky position (cone 1.5″); Sci mode only</li>
         <li><strong class="tw-text-text-primary">Overlay</strong> — a model curve on the light curve: <strong class="tw-text-text-primary">GP</strong> (a multi-band Gaussian Process, always available) or a parametric fit from the latest feature-extractor version (SPM, FLEET, or TDE tail, when available)</li>
-        <li><strong class="tw-text-text-primary">Offset</strong> — visual band separation: subtract each band's mean / median / max / min, then spread by step × frequency rank (u<g<r<i<z<Y). The +/− bumps the spread by 0.1 mag; legend shows the per-band Δ in mag (multiplicative in Flux mode)</li>
+        <li><strong class="tw-text-text-primary">Offset</strong> — visual band separation: subtract each band's mean / median / max / min, then spread by step × frequency rank (u<g<r<i<z<Y). The +/− bumps the spread by 0.1 per rank, and the legend shows each band's Δ. The arithmetic follows the axis: a magnitude added in Mag mode, the same Δ as a factor on a <em>science</em>-flux axis, and a <strong class="tw-text-text-primary">flux added</strong> on a <em>difference</em>-flux axis — difference flux crosses zero, where a factor maps 0 → 0 and so stretches the bands about the zero line instead of separating them. There the step counts robust band spreads rather than magnitudes</li>
       </ul>
       <div class="tw-font-semibold tw-mb-1">GP overlay</div>
       <p class="tw-mb-2 tw-text-text-secondary">
@@ -147,17 +147,45 @@
           />
         </label>
         {#
-          Per-band magnitude offset for visual separation. Click "Offset" to
-          reveal the centering <select> + vertical +/- micro-stepper. The
-          formula is: Δ_b = −C_b + step × rank_b, where C_b is the chosen
-          statistic of band b's magnitudes and rank_b follows the frequency
-          ordering u<g<r<i<z<Y. Δ_b is rounded to 1 decimal mag and shown
-          in the legend per band; in Flux mode it becomes a multiplicative
-          10^(−Δ_b/2.5) factor with errors scaled to preserve SNR.
-          Per-(survey, band) — same band on different surveys can have
-          different centering values. Detection points feed the centering;
-          FP and overlays inherit the same Δ_b. Periodogram and CSV stay
-          on raw values.
+          Per-band offset for visual separation. Click "Offset" to reveal the
+          centering <select> + vertical +/- micro-stepper. The formula is
+          Δ_b = −C_b − step × rank_b × unit, where C_b is the chosen statistic
+          of band b's values and rank_b follows the frequency ordering
+          u<g<r<i<z<Y.
+
+          The arithmetic follows the AXIS, because that is what the control
+          separates:
+            • Mag axis — Δ_b is a magnitude, added; rounded to 0.1 mag.
+            • Science-flux axis — the same magnitude Δ_b, applied as the
+              factor 10^(−Δ_b/2.5), with errors scaled so SNR is preserved.
+              Science flux is strictly positive, so a factor really does move
+              a band clear of its neighbours.
+            • DIFFERENCE-flux axis — Δ_b is a FLUX, added. Difference flux
+              straddles zero and a factor maps 0 → 0, so a multiplicative
+              offset only stretches each band about the zero line and leaves
+              them all on top of each other. Here `step` counts robust band
+              spreads (the widest band's 16th→84th percentile range) instead
+              of magnitudes, so the same number means the same amount of
+              separation on either axis. Errors are untouched: sliding a band
+              up the axis cannot change how well its flux was measured.
+
+          What Δ_b is keyed by follows the SOURCE, because that is what
+          decides whether two surveys' photometry is the same quantity:
+            • Science flux is absolute, so LSST g and ZTF g share one Δ_b
+              and any residual difference between them is real photometry.
+            • Difference flux is measured against each survey's OWN
+              template, so the two g's are the same band of two different
+              quantities with two different zero points. Each (survey, band)
+              is therefore centred on its own statistic — which is what
+              brings the two curves together, since a shared Δ_b would move
+              both by the same amount and leave the reference difference
+              exactly where it was. The band letter still sets the rank, so
+              both surveys' g keep one stack slot.
+
+          Detection points feed the centering; FP and overlays inherit the
+          same Δ_b (overlays take the primary survey's, since a GP band is
+          pooled across surveys and parametric fits come from the primary
+          survey's features). Periodogram and CSV stay on raw values.
         #}
         <button
           type="button"
@@ -165,7 +193,7 @@
           data-target="lc-canvas-{{ oid }}"
           data-lc-offset="off"
           data-lc-step="0.5"
-          title="Toggle per-band magnitude offset for visual separation. When on: each band's magnitudes are subtracted by their min/median/mean/max, then spread by step × frequency rank (u<g<r<i<z<Y)."
+          title="Toggle the per-band offset for visual separation. When on: each band is centred on its own min/median/mean/max, then spread by step × frequency rank (u<g<r<i<z<Y). The shift is a magnitude — or, on a difference-flux axis, a flux added rather than a factor, since difference flux crosses zero and a factor cannot separate it."
         >Offset</button>
         <span
           class="lc-offset-wrap tw-inline-flex tw-items-center tw-gap-1 tw-hidden"
@@ -174,7 +202,7 @@
           <select
             class="lc-offset-center tw-px-1 tw-py-0 tw-text-[11px] tw-bg-bg-secondary tw-border tw-border-border tw-rounded tw-text-text-primary"
             data-target="lc-canvas-{{ oid }}"
-            title="Centering statistic — each band's magnitudes are subtracted by this value before spreading."
+            title="Centering statistic — each band's values are subtracted by this value before spreading (magnitudes, or fluxes on a difference-flux axis)."
           >
             <option value="min">min</option>
             <option value="median">median</option>
@@ -186,13 +214,13 @@
               type="button"
               class="lc-offset-step-up tw-px-1 tw-py-0 tw-text-[10px] tw-border tw-border-border tw-rounded-t tw-bg-bg-secondary tw-text-text-primary hover:tw-bg-bg-tertiary"
               data-target="lc-canvas-{{ oid }}"
-              title="Increase per-rank spread by 0.1 mag (current: 0.5)."
+              title="Increase the spread by 0.1 per rank — in mag, or in band spreads on a Diff × Flux axis (current: 0.5)."
             >^</button>
             <button
               type="button"
               class="lc-offset-step-dn tw-px-1 tw-py-0 tw-text-[10px] tw-border tw-border-t-0 tw-border-border tw-rounded-b tw-bg-bg-secondary tw-text-text-primary hover:tw-bg-bg-tertiary"
               data-target="lc-canvas-{{ oid }}"
-              title="Decrease per-rank spread by 0.1 mag (current: 0.5)."
+              title="Decrease the spread by 0.1 per rank — in mag, or in band spreads on a Diff × Flux axis (current: 0.5)."
             >v</button>
           </span>
         </span>
