@@ -89,6 +89,139 @@ describe("projectPoint — per-band offset", () => {
   });
 });
 
+/* The per-band Offset's arithmetic follows the AXIS.
+ *
+ * The control exists to push bands apart on the axis that is drawn, so the
+ * shift has to be in that axis's units. A magnitude Δ becomes the factor
+ * 10^(−0.4Δ) on a flux axis, which separates SCIENCE flux (strictly
+ * positive) perfectly well — and cannot separate DIFFERENCE flux at all,
+ * because that straddles zero and a factor maps 0 → 0: every band just gets
+ * taller or shorter about the same zero line. So Diff × Flux adds a flux.
+ */
+describe("per-band Offset — which arithmetic the axis gets", () => {
+  test("only a difference-FLUX axis is additive", () => {
+    expect(T.offsetIsAdditive("flux", "diff")).toBe(true);
+    expect(T.offsetIsAdditive("flux", "sci")).toBe(false);
+    expect(T.offsetIsAdditive("mag", "diff")).toBe(false);
+    expect(T.offsetIsAdditive("mag", "sci")).toBe(false);
+  });
+
+  test("an unspecified source keeps the multiplicative behaviour", () => {
+    // A caller that forgets to thread sourceMode must not silently flip the
+    // regime — it degrades to what the chart did before this existed.
+    expect(T.offsetIsAdditive("flux", undefined)).toBe(false);
+  });
+
+  test("Diff × Flux: Δ is ADDED, and the error is left alone", () => {
+    const p = { mjd: 1, flux: 1000, e_flux: 50, isdiffpos: 1 };
+    const r = T.projectPoint(p, "flux", "diff", null, 0, 250);
+    expect(r.y).toBeCloseTo(1250, 9);
+    expect(r.e).toBeCloseTo(50, 9);        // a shift cannot change the SNR
+    expect(r.yLo).toBeCloseTo(1200, 9);
+    expect(r.yHi).toBeCloseTo(1300, 9);
+  });
+
+  test("a band that crosses zero really is separated, not just stretched", () => {
+    // The whole point. Under the old factor both of these stayed on opposite
+    // sides of zero, however large the offset got; a point AT zero never
+    // moved at all.
+    const at = (flux) =>
+      T.projectPoint({ mjd: 1, flux, isdiffpos: 1 }, "flux", "diff", null, 0, 500).y;
+    expect(at(0)).toBeCloseTo(500, 9);
+    expect(at(-200)).toBeCloseTo(300, 9);
+    expect(at(200)).toBeCloseTo(700, 9);
+    // ...all three on the same side of zero, i.e. the band moved.
+    for (const f of [0, -200, 200]) expect(at(f)).toBeGreaterThan(0);
+  });
+
+  test("Sci × Flux keeps the multiplicative Δ, errors and all", () => {
+    const p = { mjd: 1, sci_flux: 1000, e_sci_flux: 50 };
+    const r = T.projectPoint(p, "flux", "sci", null, 0, 1);
+    const k = Math.pow(10, -0.4);           // 10^(−0.4·Δ)
+    expect(r.y).toBeCloseTo(1000 * k, 6);
+    expect(r.e).toBeCloseTo(50 * k, 6);     // SNR preserved
+  });
+
+  test("the overlays shift exactly like the points under them", () => {
+    // A GP or parametric curve that kept the old factor while the detections
+    // moved additively would float off its own data.
+    expect(T.projectFluxModel(1000, "flux", "diff", null, 0, 250)).toBeCloseTo(1250, 9);
+    expect(T.projectFluxModel(1000, "flux", "sci", null, 0, 1))
+      .toBeCloseTo(1000 * Math.pow(10, -0.4), 6);
+    // projectModel takes a magnitude in; 23.9 mag ≡ 1000 nJy at ZP 31.4.
+    expect(T.projectModel(23.9, "flux", "diff", null, 0, 250)).toBeCloseTo(1250, 6);
+  });
+});
+
+/* The Δ map itself. */
+describe("computeOffsetMap — the per-band Δ", () => {
+  const band = (name, fluxes) => ({
+    name, points: fluxes.map((f, i) => ({ mjd: i, flux: f, isdiffpos: 1, sci_flux: f })),
+  });
+  const chart = (bands, extra = {}) => ({
+    $lcOffset: "on", $lcOffsetCenter: "median", $lcOffsetStep: 0.5,
+    $lcRaw: { bands, fpBands: [] }, ...extra,
+  });
+
+  test("off → an empty map, so every Δ degenerates to 0", () => {
+    const c = chart([band("g", [1, 2, 3])], { $lcOffset: "off" });
+    expect(T.computeOffsetMap(c, "flux", "diff", {}, null).size).toBe(0);
+  });
+
+  test("Diff × Flux: Δ is in nJy and spreads by rank", () => {
+    // Two zero-centred bands with the same spread: centring moves neither,
+    // so the whole separation is the rank term, split symmetrically about 0
+    // by the mean-subtraction pass.
+    const c = chart([band("g", [-100, 0, 100]), band("r", [-100, 0, 100])]);
+    const m = T.computeOffsetMap(c, "flux", "diff", {}, null);
+    // g is rank 1, r is rank 2 — one step apart, and a step is 0.5 of the
+    // robust spread (here 200 nJy), so 50 nJy either side of zero.
+    expect(m.get("g") - m.get("r")).toBeCloseTo(100, 6);
+    expect(m.get("g")).toBeCloseTo(50, 6);
+    expect(m.get("r")).toBeCloseTo(-50, 6);
+  });
+
+  test("the same chart in Mag mode still gets magnitudes", () => {
+    const c = chart([band("g", [100, 200, 300]), band("r", [100, 200, 300])]);
+    const m = T.computeOffsetMap(c, "mag", "diff", {}, null);
+    // One 0.5-mag step between adjacent ranks, centred on zero.
+    expect(m.get("g") - m.get("r")).toBeCloseTo(0.5, 6);
+  });
+
+  test("the flux Δ scales with the data, so it works on any object", () => {
+    const small = chart([band("g", [-1, 0, 1]), band("r", [-1, 0, 1])]);
+    const big = chart([band("g", [-1e6, 0, 1e6]), band("r", [-1e6, 0, 1e6])]);
+    const a = T.computeOffsetMap(small, "flux", "diff", {}, null);
+    const b = T.computeOffsetMap(big, "flux", "diff", {}, null);
+    expect(b.get("g") / a.get("g")).toBeCloseTo(1e6, 3);
+  });
+
+  test("the separation unit clears the WIDEST band, not the typical one", () => {
+    // Otherwise a band several times wider than its neighbour stays on top
+    // of it at step = 1.
+    const pool = new Map([["g", [-10, 0, 10]], ["r", [-1000, 0, 1000]]]);
+    expect(T.robustFluxScale(pool)).toBeCloseTo(2000, 6);
+  });
+
+  test("a degenerate pool still yields a usable scale, never 0", () => {
+    expect(T.robustFluxScale(new Map([["g", [500]]]))).toBeCloseTo(500, 6);
+    expect(T.robustFluxScale(new Map([["g", [0, 0]]]))).toBe(1);
+    expect(T.robustFluxScale(new Map())).toBe(1);
+  });
+});
+
+describe("formatOffsetDelta — the legend suffix", () => {
+  test("a magnitude Δ keeps one decimal", () => {
+    expect(T.formatOffsetDelta(-0.5, "mag")).toBe("0.5");
+  });
+
+  test("a flux Δ goes to 3 significant figures, exponent when large", () => {
+    expect(T.formatOffsetDelta(123.456, "flux")).toBe("123");
+    expect(T.formatOffsetDelta(-245000, "flux")).toBe("2.45e5");
+    expect(T.formatOffsetDelta(0, "flux")).toBe("0");
+  });
+});
+
 describe("projectPoint — null guards", () => {
   test("non-positive flux in mag mode → null (log undefined)", () => {
     expect(T.projectPoint({ flux: -5, mjd: 1 }, "mag", "diff", null, 0, 0)).toBeNull();
@@ -145,33 +278,33 @@ describe("marker / label helpers", () => {
 
 describe("projectModel — parametric overlay (magnitude input)", () => {
   test("mag axis: additive A + μ + offset, mirroring projectPoint", () => {
-    expect(T.projectModel(20, "mag", null, 0, 0)).toBeCloseTo(20, 9);
+    expect(T.projectModel(20, "mag", "diff", null, 0, 0)).toBeCloseTo(20, 9);
     // 20 − A(0.3) − μ(35) + offset(0.1)
-    expect(T.projectModel(20, "mag", 35, 0.3, 0.1)).toBeCloseTo(-15.2, 9);
+    expect(T.projectModel(20, "mag", "diff", 35, 0.3, 0.1)).toBeCloseTo(-15.2, 9);
   });
 
   test("flux axis: mag → nJy via AB ZP 31.4", () => {
-    expect(T.projectModel(20, "flux", null, 0, 0)).toBeCloseTo(36307.8055, 3);
+    expect(T.projectModel(20, "flux", "diff", null, 0, 0)).toBeCloseTo(36307.8055, 3);
   });
 
   test("non-finite magnitude → null", () => {
-    expect(T.projectModel(Infinity, "mag", null, 0, 0)).toBeNull();
-    expect(T.projectModel(NaN, "flux", null, 0, 0)).toBeNull();
+    expect(T.projectModel(Infinity, "mag", "diff", null, 0, 0)).toBeNull();
+    expect(T.projectModel(NaN, "flux", "diff", null, 0, 0)).toBeNull();
   });
 });
 
 describe("projectFluxModel — parametric overlay (flux input, e.g. GP)", () => {
   test("flux axis passes nJy through", () => {
-    expect(T.projectFluxModel(5000, "flux", null, 0, 0)).toBeCloseTo(5000, 9);
+    expect(T.projectFluxModel(5000, "flux", "diff", null, 0, 0)).toBeCloseTo(5000, 9);
   });
 
   test("mag axis converts via AB ZP 31.4", () => {
-    expect(T.projectFluxModel(5000, "mag", null, 0, 0)).toBeCloseTo(22.152575, 5);
+    expect(T.projectFluxModel(5000, "mag", "diff", null, 0, 0)).toBeCloseTo(22.152575, 5);
   });
 
   test("non-positive flux is a gap in mag mode but kept in flux mode", () => {
-    expect(T.projectFluxModel(-3, "mag", null, 0, 0)).toBeNull();
-    expect(T.projectFluxModel(-3, "flux", null, 0, 0)).toBe(-3);
+    expect(T.projectFluxModel(-3, "mag", "diff", null, 0, 0)).toBeNull();
+    expect(T.projectFluxModel(-3, "flux", "diff", null, 0, 0)).toBe(-3);
   });
 });
 

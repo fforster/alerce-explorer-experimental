@@ -492,6 +492,30 @@
     return p.flux == null ? null : p.flux * (p.isdiffpos === -1 ? -1 : 1);
   }
 
+  // Which arithmetic the per-band Offset uses on the CURRENT axis.
+  //
+  // The Offset exists to separate bands vertically on whatever axis is drawn,
+  // so it has to be a shift IN THE UNITS OF THAT AXIS. On a magnitude axis
+  // that is Δ mag, which on a linear SCIENCE-flux axis becomes the equivalent
+  // factor 10^(−0.4·Δ) — fine there, because science flux is strictly
+  // positive, so scaling really does move a band away from its neighbours.
+  //
+  // DIFFERENCE flux is the case that breaks: it straddles zero. A
+  // multiplicative factor maps 0 → 0, so it stretches each band about the
+  // zero line instead of moving it — the bands stay on top of each other,
+  // only fatter or thinner, which is the one thing the control exists to
+  // prevent. It is most obvious folded, where the point of the control is to
+  // stack the phase curves, but the arithmetic is no better unfolded, and a
+  // meaning that flipped when the Fold button was pressed would be worse than
+  // either. So: Diff × Flux shifts ADDITIVELY, in flux units; every other
+  // combination keeps the magnitude Δ it has always had.
+  //
+  // `sourceMode` must be an explicit "diff" — a caller that doesn't pass it
+  // gets the multiplicative behaviour, never a silent regime change.
+  function offsetIsAdditive(axisMode, sourceMode) {
+    return axisMode !== "mag" && sourceMode === "diff";
+  }
+
   function projectPoint(p, axisMode, sourceMode, distMod, extMag, offsetMag) {
     // Mag mode deliberately keeps |difference flux|. A negative difference has
     // no AB magnitude at all, and ZTF's own `magpsf` IS the magnitude of the
@@ -507,8 +531,10 @@
     const A = extMag || 0;
     const mu = distMod || 0;
     // Per-band Offset toggle: m_new = m_old + Δ in mag space; equivalent
-    // multiplicative 10^(−0.4·Δ) in flux space (errors scale by the same
-    // factor so SNR is preserved). 0 = no shift.
+    // multiplicative 10^(−0.4·Δ) on a science-flux axis (errors scale by the
+    // same factor so SNR is preserved), and a plain addition in nJy on a
+    // DIFFERENCE-flux axis, which straddles zero and so cannot be separated
+    // by a factor — see offsetIsAdditive. 0 = no shift either way.
     const dMag = offsetMag || 0;
     if (axisMode === "mag") {
       if (flux <= 0) return null;
@@ -543,9 +569,17 @@
       if (e != null) e *= scaleD;
     }
     if (dMag !== 0) {
-      const scaleO = Math.pow(10, -0.4 * dMag);
-      y *= scaleO;
-      if (e != null) e *= scaleO;
+      if (offsetIsAdditive(axisMode, sourceMode)) {
+        // Additive, in the axis's own flux units. The error is NOT touched:
+        // sliding a band up the axis cannot change how well its flux is
+        // measured (the multiplicative branch scales `e` because a factor
+        // genuinely rescales the whole band, SNR included).
+        y += dMag;
+      } else {
+        const scaleO = Math.pow(10, -0.4 * dMag);
+        y *= scaleO;
+        if (e != null) e *= scaleO;
+      }
     }
     const yLo = e != null ? y - e : null;
     const yHi = e != null ? y + e : null;
@@ -660,16 +694,19 @@
   // same distMod + extinction + band-offset corrections `projectPoint`
   // applies to detections. Returns null when the projection would need
   // log of a non-positive number.
-  function projectModel(mag, axisMode, distMod, extMag, offsetMag) {
+  function projectModel(mag, axisMode, sourceMode, distMod, extMag, offsetMag) {
     if (!isFinite(mag)) return null;
     const A = extMag || 0;
     const mu = distMod || 0;
     const dMag = offsetMag || 0;
+    const addOffset = offsetIsAdditive(axisMode, sourceMode);
     if (axisMode === "mag") return mag - A - mu + dMag;
-    // Flux path: mag → flux (nJy) and then apply the A + μ + offset scalings.
+    // Flux path: mag → flux (nJy) and then apply the A + μ scalings, plus the
+    // offset — as a factor on a science-flux axis, as a shift on a difference
+    // one, exactly as projectPoint does it for the detections underneath.
     const flux = Math.pow(10, (AB_ZP_NJY - mag) / 2.5);
-    const scale = Math.pow(10, 0.4 * (A + mu - dMag));
-    return flux * scale;
+    if (addOffset) return flux * Math.pow(10, 0.4 * (A + mu)) + dMag;
+    return flux * Math.pow(10, 0.4 * (A + mu - dMag));
   }
 
   // Flux-input sibling of projectModel for the GP overlay, which carries its
@@ -678,7 +715,7 @@
   // so the GP curves track the detections through every toggle. Difference
   // flux can be ≤ 0 (a fade below the reference); in mag mode such points have
   // no magnitude and become gaps, while in flux mode they're kept as-is.
-  function projectFluxModel(flux, axisMode, distMod, extMag, offsetMag) {
+  function projectFluxModel(flux, axisMode, sourceMode, distMod, extMag, offsetMag) {
     if (!isFinite(flux)) return null;
     const A = extMag || 0;
     const mu = distMod || 0;
@@ -686,6 +723,9 @@
     if (axisMode === "mag") {
       if (!(flux > 0)) return null;
       return AB_ZP_NJY - 2.5 * Math.log10(flux) - A - mu + dMag;
+    }
+    if (offsetIsAdditive(axisMode, sourceMode)) {
+      return flux * Math.pow(10, 0.4 * (A + mu)) + dMag;
     }
     return flux * Math.pow(10, 0.4 * (A + mu - dMag));
   }
@@ -724,11 +764,11 @@
   // (optional) fold, return a sorted {x,y} array ready for Chart.js. Returns
   // null for points the projection rejects (e.g. mag at non-positive flux
   // after extinction brings it below zero — shouldn't happen in practice).
-  function projectOverlayGrid(gridMags, bandName, axisMode, distMod, extByBand, foldPeriod, offsetMag) {
+  function projectOverlayGrid(gridMags, bandName, axisMode, sourceMode, distMod, extByBand, foldPeriod, offsetMag) {
     const extMag = (extByBand || {})[bandName] || 0;
     const pts = gridMags
       .map(({ mjd, mag }) => {
-        const y = projectModel(mag, axisMode, distMod, extMag, offsetMag);
+        const y = projectModel(mag, axisMode, sourceMode, distMod, extMag, offsetMag);
         return y == null || !isFinite(y) ? null : { x: mjd, y };
       })
       .filter(Boolean);
@@ -755,7 +795,7 @@
     };
   }
 
-  function computeSPMTraces(fits, bands, axisMode, distMod, extByBand, foldPeriod, offsetFor) {
+  function computeSPMTraces(fits, bands, axisMode, sourceMode, distMod, extByBand, foldPeriod, offsetFor) {
     if (!fits || !fits.spm) return [];
     const env = mjdEnvelope(bands);
     if (!env) return [];
@@ -774,7 +814,7 @@
         const mag = AB_ZP_NJY - 2.5 * Math.log10(fluxNjy);
         grid.push({ mjd: env.min + t, mag });
       }
-      const pts = projectOverlayGrid(grid, band, axisMode, distMod, extByBand, foldPeriod, offsetFor(band));
+      const pts = projectOverlayGrid(grid, band, axisMode, sourceMode, distMod, extByBand, foldPeriod, offsetFor(band));
       if (pts.length) {
         const ds = makeOverlayDataset("spm", band, pts);
         ds.$band = band;
@@ -802,7 +842,7 @@
     return Math.exp(w * dt) - a * w * dt + m0;
   }
 
-  function computeFleetTraces(fits, bands, fpBands, axisMode, distMod, extByBand, foldPeriod, offsetFor) {
+  function computeFleetTraces(fits, bands, fpBands, axisMode, sourceMode, distMod, extByBand, foldPeriod, offsetFor) {
     if (!fits || !fits.fleet) return [];
     const env = mjdEnvelope(bands);
     if (!env) return [];
@@ -839,7 +879,7 @@
         if (!isFinite(mag)) continue;
         grid.push({ mjd, mag });
       }
-      const pts = projectOverlayGrid(grid, band, axisMode, distMod, extByBand, foldPeriod, offsetFor(band));
+      const pts = projectOverlayGrid(grid, band, axisMode, sourceMode, distMod, extByBand, foldPeriod, offsetFor(band));
       if (pts.length) {
         const ds = makeOverlayDataset("fleet", band, pts);
         ds.$band = band;
@@ -853,7 +893,7 @@
   // t_peak is data-derived (not stored): brightest detection in-band passing
   // e_mag < 1.0 and mag < 30, matching the extractor. We only have fluxes in
   // the client, so we derive mag/e_mag from flux/eFlux (ZP 31.4 in nJy).
-  function computeTDETailTraces(fits, bands, axisMode, distMod, extByBand, foldPeriod, offsetFor) {
+  function computeTDETailTraces(fits, bands, axisMode, sourceMode, distMod, extByBand, foldPeriod, offsetFor) {
     if (!fits || !fits.tde) return [];
     const traces = [];
     for (const [band, p] of Object.entries(fits.tde)) {
@@ -883,7 +923,7 @@
         if (!isFinite(mag)) continue;
         grid.push({ mjd, mag });
       }
-      const pts = projectOverlayGrid(grid, band, axisMode, distMod, extByBand, foldPeriod, offsetFor(band));
+      const pts = projectOverlayGrid(grid, band, axisMode, sourceMode, distMod, extByBand, foldPeriod, offsetFor(band));
       if (pts.length) {
         const ds = makeOverlayDataset("tde", band, pts);
         ds.$band = band;
@@ -915,10 +955,10 @@
   // so the mean line and the two envelope edges stay the same length and
   // Chart.js's fill-between lines up. `xArr` is already MJD (time fit) or
   // phase ∈ [0,1] (folded fit); no client-side folding happens here.
-  function gpProjectFlux(fluxArr, xArr, axisMode, distMod, extMag, offsetMag) {
+  function gpProjectFlux(fluxArr, xArr, axisMode, sourceMode, distMod, extMag, offsetMag) {
     const pts = new Array(fluxArr.length);
     for (let i = 0; i < fluxArr.length; i++) {
-      const y = projectFluxModel(fluxArr[i], axisMode, distMod, extMag, offsetMag);
+      const y = projectFluxModel(fluxArr[i], axisMode, sourceMode, distMod, extMag, offsetMag);
       pts[i] = { x: xArr[i], y: y == null || !isFinite(y) ? null : y };
     }
     return pts;
@@ -932,6 +972,7 @@
   }
 
   function computeGPTraces(chart, axisMode, distMod, extByBand, foldPeriod, offsetFor) {
+    const sourceMode = chart.$lcSource;
     const gp = chart.$lcGp;
     if (!gp || !gp.available || !Array.isArray(gp.grid)) return [];
     // The live fit must match the chart's current fold state AND period: a
@@ -950,7 +991,7 @@
       const offsetMag = offsetFor(band);
       const color = BAND_COLORS[band] || BAND_COLORS.unknown;
       const mean = gpCycles(
-        gpProjectFlux(g.flux_mean, g.mjd, axisMode, distMod, extMag, offsetMag), folded);
+        gpProjectFlux(g.flux_mean, g.mjd, axisMode, sourceMode, distMod, extMag, offsetMag), folded);
       if (!mean.some((p) => p.y != null)) continue;
       // ±2σ envelope as a filled band between two edge datasets — shown folded
       // too, since the phase-space fit makes it meaningful (not a smeared time
@@ -963,9 +1004,9 @@
         hi[i] = g.flux_mean[i] + s;
       }
       const loPts = gpCycles(
-        gpProjectFlux(lo, g.mjd, axisMode, distMod, extMag, offsetMag), folded);
+        gpProjectFlux(lo, g.mjd, axisMode, sourceMode, distMod, extMag, offsetMag), folded);
       const hiPts = gpCycles(
-        gpProjectFlux(hi, g.mjd, axisMode, distMod, extMag, offsetMag), folded);
+        gpProjectFlux(hi, g.mjd, axisMode, sourceMode, distMod, extMag, offsetMag), folded);
       // Order matters: the upper edge fills to the dataset immediately before
       // it (fill: '-1'), which must be the lower edge.
       traces.push(makeGpEdgeDataset(survey, band, loPts, color, false));
@@ -1029,11 +1070,12 @@
     // detection on either survey). Falls back to 0 when Offset is off or
     // the band has no entry.
     const survey = chart.$lcSurvey || "";
+    const sourceMode = chart.$lcSource;
     const offsetFor = (band) => (offsetMap && offsetMap.get(band)) || 0;
     let traces = [];
-    if (key === "spm") traces = computeSPMTraces(fits, bands, axisMode, distMod, extByBand, foldPeriod, offsetFor);
-    else if (key === "fleet") traces = computeFleetTraces(fits, bands, fpBands, axisMode, distMod, extByBand, foldPeriod, offsetFor);
-    else if (key === "tde") traces = computeTDETailTraces(fits, bands, axisMode, distMod, extByBand, foldPeriod, offsetFor);
+    if (key === "spm") traces = computeSPMTraces(fits, bands, axisMode, sourceMode, distMod, extByBand, foldPeriod, offsetFor);
+    else if (key === "fleet") traces = computeFleetTraces(fits, bands, fpBands, axisMode, sourceMode, distMod, extByBand, foldPeriod, offsetFor);
+    else if (key === "tde") traces = computeTDETailTraces(fits, bands, axisMode, sourceMode, distMod, extByBand, foldPeriod, offsetFor);
     else if (isGpOverlay(key)) traces = computeGPTraces(chart, axisMode, distMod, extByBand, foldPeriod, offsetFor);
     // Stamp survey + kind so the legend grouper places overlays under the
     // right survey's header. The parametric overlays derive from the primary
@@ -1319,17 +1361,71 @@
     return out;
   }
 
-  function computeOffsetMap(chart, sourceMode, extByBand) {
+  // The additive regime's equivalent of magsOfBand: the band's points as the
+  // flux axis will actually draw them — signed difference flux (trap #23),
+  // scaled by this band's extinction and by the distance modulus.
+  //
+  // Unlike the magnitude pool, μ canNOT be dropped here. On a magnitude axis
+  // it is one additive constant shared by every band, so it cancels in the
+  // mean-subtraction below; on a flux axis it is a FACTOR, and dropping it
+  // would size the shifts in apparent nJy while the axis is drawn in absolute
+  // nJy — in Abs mode the bands would barely move.
+  function fluxesOfBand(band, extMag, distMod) {
+    const out = [];
+    const scale = Math.pow(10, 0.4 * ((extMag || 0) + (distMod || 0)));
+    for (const p of band.points || []) {
+      const f = signedDiffFlux(p);
+      if (f == null || !isFinite(f)) continue;
+      out.push(f * scale);
+    }
+    return out;
+  }
+
+  // A robust amplitude for the whole chart, used as the unit of separation in
+  // the additive regime: one `step` per rank means one of these.
+  //
+  // It is the LARGEST per-band 16th-to-84th-percentile spread, not the median
+  // of them: the shift has to clear the widest band or the bands it is
+  // supposed to separate still overlap. The percentile range (rather than
+  // max−min) keeps a single outlying epoch — a flare, a bad subtraction —
+  // from setting the scale for the whole plot.
+  function robustFluxScale(pool) {
+    let best = 0;
+    for (const values of pool.values()) {
+      if (values.length < 2) continue;
+      const sorted = values.slice().sort((a, b) => a - b);
+      const at = (q) => sorted[Math.min(sorted.length - 1,
+                                        Math.max(0, Math.round(q * (sorted.length - 1))))];
+      best = Math.max(best, at(0.84) - at(0.16));
+    }
+    if (best > 0) return best;
+    // Degenerate: one point per band, or every point identical. Fall back to
+    // the largest |flux| so the spread is still on the data's own scale, and
+    // to 1 only when there is no scale to be had at all.
+    for (const values of pool.values()) {
+      for (const v of values) best = Math.max(best, Math.abs(v));
+    }
+    return best > 0 ? best : 1;
+  }
+
+  function computeOffsetMap(chart, axisMode, sourceMode, extByBand, distMod) {
     if (chart.$lcOffset !== "on") return new Map();
     const center = chart.$lcOffsetCenter || "median";
     const step = isFinite(chart.$lcOffsetStep) ? chart.$lcOffsetStep : 0;
+    // Diff × Flux separates by ADDING a flux, everything else by adding a
+    // magnitude — see offsetIsAdditive. The two regimes share this whole
+    // function; only the per-band sample and the unit of `step` differ.
+    const additive = offsetIsAdditive(axisMode, sourceMode);
     const out = new Map();
     // Pool magnitudes by band letter across both surveys and across det + FP
     // so a g band gets one Δ regardless of where the photometry came from.
     const pool = new Map();  // band → number[]
     const addBands = (bands) => {
       for (const b of bands || []) {
-        const mags = magsOfBand(b, sourceMode, (extByBand || {})[b.name] || 0);
+        const ext = (extByBand || {})[b.name] || 0;
+        const mags = additive
+          ? fluxesOfBand(b, ext, distMod)
+          : magsOfBand(b, sourceMode, ext);
         if (!mags.length) continue;
         if (!pool.has(b.name)) pool.set(b.name, []);
         const arr = pool.get(b.name);
@@ -1352,11 +1448,15 @@
     // mode the multiplicative factor 10^(−0.4·Δ) grows for negative Δ, so
     // higher-rank bands also move up. step is clamped to [0, ∞) by the
     // stepper bindings so this term only ever spreads, never compresses.
+    // In the additive regime `step` is counted in robust band spreads rather
+    // than in magnitudes, so that one number means the same thing ("this much
+    // separation per rank") on either axis and survives a Flux↔Mag toggle.
+    const unit = additive ? robustFluxScale(pool) : 1;
     const raws = [];
     for (const [band, mags] of pool) {
       const C = statOf(mags, center);
       const rank = BAND_RANK[band] != null ? BAND_RANK[band] : 0;
-      raws.push({ band, raw: -C - step * rank });
+      raws.push({ band, raw: -C - step * rank * unit });
     }
     // Pass 2: subtract the mean across all bands. A constant added to every
     // Δ_b just translates the whole chart vertically without separating the
@@ -1366,11 +1466,25 @@
     for (const r of raws) sum += r.raw;
     const meanRaw = sum / raws.length;
     for (const { band, raw } of raws) {
-      // Round the *displayed* total to 0.1 mag so the legend value is what
-      // actually got applied to the points.
-      out.set(band, Math.round((raw - meanRaw) * 10) / 10);
+      // Round the *displayed* total so the legend value is exactly what got
+      // applied to the points: 0.1 mag, or 3 significant figures of flux
+      // (a fixed number of decimals is meaningless when the axis can run
+      // from a few nJy to 10^9).
+      const d = raw - meanRaw;
+      out.set(band, additive ? Number(d.toPrecision(3)) : Math.round(d * 10) / 10);
     }
     return out;
+  }
+
+  // The legend's Δ suffix. A magnitude Δ is small and reads well with one
+  // decimal; a flux Δ can be anything from 10 to 10^9 nJy, so it goes to 3
+  // significant figures and switches to exponent form rather than printing a
+  // nine-digit number into a legend row.
+  function formatOffsetDelta(d, unit) {
+    const a = Math.abs(d);
+    if (unit !== "flux") return a.toFixed(1);
+    if (a !== 0 && (a >= 1e4 || a < 1e-2)) return a.toExponential(2).replace("e+", "e");
+    return String(Number(a.toPrecision(3)));
   }
 
   // Per-band A_λ = R_λ · E(B-V) when Der mode is armed with a positive
@@ -1493,8 +1607,10 @@
     // 5th projectPoint arg degenerates to 0 and nothing shifts. Stashed on
     // the chart so the legend's generateLabels can read the same Δ values
     // and append " ± X.X" suffixes consistent with what the points show.
-    const offsetMap = computeOffsetMap(chart, sourceMode, extByBand);
+    const offsetMap = computeOffsetMap(chart, axisMode, sourceMode, extByBand, distMod);
     chart.$lcOffsetMap = offsetMap;
+    // The legend has to format Δ in whatever unit it ended up being.
+    chart.$lcOffsetUnit = offsetIsAdditive(axisMode, sourceMode) ? "flux" : "mag";
     // Draw-only: the GP excluded flagged points server-side regardless, so
     // this never moves a fit.
     const hideFlagged = !!chart.$lcHideFlagged;
@@ -1895,7 +2011,7 @@
                   if (!offOn || !offsetMap) return "";
                   const d = offsetMap.get(ds.$band || "");
                   if (d == null || d === 0) return "";
-                  return ` ${d > 0 ? "+" : "−"} ${Math.abs(d).toFixed(1)}`;
+                  return ` ${d > 0 ? "+" : "−"} ${formatOffsetDelta(d, ch.$lcOffsetUnit)}`;
                 };
                 // groups[survey][kind] → [item, …]
                 const groups = new Map();
@@ -2825,10 +2941,14 @@
   // ultimately cares about.
   function setStepTooltips(target, step) {
     const fmt = step.toFixed(1);
+    // The unit depends on the axis — magnitudes, or robust band spreads on a
+    // difference-flux axis, where a multiplicative shift cannot separate
+    // anything. One number, the same meaning: this much spread per rank.
+    const unit = "per rank — in mag, or in band spreads on a Diff × Flux axis";
     const up = document.querySelector(`.lc-offset-step-up[data-target="${target}"]`);
     const dn = document.querySelector(`.lc-offset-step-dn[data-target="${target}"]`);
-    if (up) up.title = `Increase per-rank spread by 0.1 mag (current: ${fmt}).`;
-    if (dn) dn.title = `Decrease per-rank spread by 0.1 mag (current: ${fmt}).`;
+    if (up) up.title = `Increase the spread by 0.1 ${unit} (current: ${fmt}).`;
+    if (dn) dn.title = `Decrease the spread by 0.1 ${unit} (current: ${fmt}).`;
   }
 
   function bindOffsetToggle(btn) {
@@ -3433,5 +3553,8 @@
     // Forced-photometry quality flags: the predicate and the raw-row count
     // the legend's "flagged (N)" row is built from.
     isFlagged, countFlaggedRows,
+    // Per-band Offset: which arithmetic the current axis uses, the Δ map
+    // itself, and the legend's formatting of it.
+    offsetIsAdditive, computeOffsetMap, robustFluxScale, formatOffsetDelta,
   };
 })();
