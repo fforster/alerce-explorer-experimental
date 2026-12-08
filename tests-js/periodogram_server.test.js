@@ -202,3 +202,36 @@ describe("panel mode accessors", () => {
     expect(T.includeFp(panel({ pgFp: "1" }))).toBe(true);
   });
 });
+
+describe("falling back must not inherit fastperiod's period envelope", () => {
+  // fastperiod sweeps [0.025, 1000] d in ~40 ms; the browser engine over the
+  // same range is ~580k frequencies, chunked at 50 ms a slice. Dropping to
+  // the fallback with those numbers still in the boxes starts a sweep the
+  // user never asked for — which is exactly how the e2e fallback spec first
+  // timed out.
+  const panel = (lo, hi) => {
+    const el = document.createElement("div");
+    el.innerHTML = `<input data-pg-min value="${lo}"><input data-pg-max value="${hi}">`;
+    return el;
+  };
+
+  test("a server-wide range is pulled back, and reported", () => {
+    const p = panel("0.025", "1000");
+    expect(T.narrowRangeForFallback(p)).toBe("0.1–100");
+    expect(p.querySelector("[data-pg-min]").value).toBe("0.1");
+    expect(p.querySelector("[data-pg-max]").value).toBe("100");
+  });
+
+  test("a range the user already narrowed is left exactly alone", () => {
+    const p = panel("1", "20");
+    expect(T.narrowRangeForFallback(p)).toBe("");
+    expect(p.querySelector("[data-pg-min]").value).toBe("1");
+    expect(p.querySelector("[data-pg-max]").value).toBe("20");
+  });
+
+  test("only the offending end is moved", () => {
+    const p = panel("5", "1000");
+    expect(T.narrowRangeForFallback(p)).toBe("5–100");
+    expect(p.querySelector("[data-pg-min]").value).toBe("5");
+  });
+});

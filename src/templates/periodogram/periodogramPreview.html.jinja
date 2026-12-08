@@ -93,14 +93,17 @@
     <label class="tw-inline-flex tw-items-center tw-gap-1 tw-text-text-muted"
       title="Lower period bound (days). Sets the upper end of the frequency search grid (1/Min P).">
       Min P
-      <input data-pg-min type="number" value="0.025" step="0.005" min="0.025"
+      {# fastperiod's envelope when it is doing the work; the narrower range
+         this panel always used when the browser is, because the in-browser
+         sweep over [0.025, 1000] d is ~580k frequencies. #}
+      <input data-pg-min type="number" value="{{ '0.025' if pg_server else '0.1' }}" step="0.005" min="0.025"
         class="tw-w-12 tw-px-1 tw-py-0 tw-bg-bg-secondary tw-border tw-border-border tw-rounded tw-text-text-primary tw-font-mono"
         title="Lower period bound (days). Sets the upper end of the frequency search grid (1/Min P)." />
     </label>
     <label class="tw-inline-flex tw-items-center tw-gap-1 tw-text-text-muted"
       title="Upper period bound (days). Sets the lower end of the frequency search grid (1/Max P). Cap below the time baseline T — periods longer than T can't be detected.">
       Max P
-      <input data-pg-max type="number" value="1000" step="1" min="1" max="1000"
+      <input data-pg-max type="number" value="{{ '1000' if pg_server else '100' }}" step="1" min="1" max="1000"
         class="tw-w-14 tw-px-1 tw-py-0 tw-bg-bg-secondary tw-border tw-border-border tw-rounded tw-text-text-primary tw-font-mono"
         title="Upper period bound (days). Sets the lower end of the frequency search grid (1/Max P). Cap below the time baseline T — periods longer than T can't be detected." />
     </label>

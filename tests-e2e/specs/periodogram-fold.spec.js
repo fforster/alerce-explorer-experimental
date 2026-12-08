@@ -69,11 +69,21 @@ test("the in-browser fallback engine still folds when the server has no period s
   await openGoldenDetail(page);
   await waitForLcData(page);
   await page.evaluate(() => {
-    document.querySelector("[data-pg-panel]").dataset.pgServer = "0";
+    const p = document.querySelector("[data-pg-panel]");
+    p.dataset.pgServer = "0";
+    // The server stamped fastperiod's wide envelope into the inputs; the
+    // browser engine cannot sweep it. A real fallback page is rendered with
+    // the narrow defaults instead, so put those back before opening.
+    p.querySelector("[data-pg-min]").value = "0.1";
+    p.querySelector("[data-pg-max]").value = "100";
+    p.querySelector("[data-pg-fallback-only]").classList.remove("tw-hidden");
   });
 
   const panel = await openPanel(page);
   await expect(panel.locator("[data-pg-oversample]")).toBeVisible();
+  // Nothing may auto-run here: an unasked in-browser sweep would freeze the
+  // panel and latch out the Compute click behind it.
+  await expect(panel.locator("[data-pg-status]")).not.toContainText("Computing");
   await narrowRange(panel);
   await panel.locator("[data-pg-compute]").click();
   await expectFolded(page);

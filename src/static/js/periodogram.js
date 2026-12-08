@@ -1012,9 +1012,36 @@
     if (panel.dataset.pgFellBack === "1") return;
     panel.dataset.pgFellBack = "1";
     panel.dataset.pgServer = "0";
-    setStatus(panel, `${why} Using the in-browser GLS.`, "error");
     revealFallbackControls(panel);
+    const narrowed = narrowRangeForFallback(panel);
+    setStatus(
+      panel,
+      `${why} Using the in-browser GLS`
+      + (narrowed ? `, over ${narrowed} d.` : "."),
+      "error",
+    );
     return computeLocal(panel);
+  }
+
+  // fastperiod's envelope is [0.025, 1000] d, which the C core sweeps in ~40 ms
+  // and the browser cannot. Dropping to the fallback with those numbers still
+  // in the boxes would start a ~580k-frequency sweep the user never asked for,
+  // so pull them back to the range this panel shipped with before the server
+  // engine existed — and say so in the status line rather than silently
+  // searching somewhere else than the inputs claim.
+  const FALLBACK_PMIN = 0.1;
+  const FALLBACK_PMAX = 100;
+
+  function narrowRangeForFallback(panel) {
+    const lo = panel.querySelector("[data-pg-min]");
+    const hi = panel.querySelector("[data-pg-max]");
+    if (!lo || !hi) return "";
+    const curLo = parseFloat(lo.value);
+    const curHi = parseFloat(hi.value);
+    if (!(curLo < FALLBACK_PMIN) && !(curHi > FALLBACK_PMAX)) return "";
+    if (curLo < FALLBACK_PMIN) lo.value = String(FALLBACK_PMIN);
+    if (curHi > FALLBACK_PMAX) hi.value = String(FALLBACK_PMAX);
+    return `${lo.value}–${hi.value}`;
   }
 
   // The oversample input is hidden in server mode because fastperiod chooses
@@ -1118,12 +1145,23 @@
     el.textContent = bits.join(" · ");
   }
 
-  // First-open auto-run. Deferred a frame so the slot is laid out and
-  // Chart.js measures a real canvas, and skipped when the light curve hasn't
-  // landed yet — the user's Compute click will work once it has.
+  // First-open auto-run, SERVER ENGINE ONLY.
+  //
+  // Auto-running is justified by the search costing ~40 ms on the server. The
+  // in-browser engine over the same period range is a ~580k-frequency sweep —
+  // minutes, chunked at 50 ms a slice — so starting one unasked would freeze
+  // the panel for every user on a platform fastperiod has no wheel for, and
+  // block their Compute click behind the `pgRunning` latch while it ground
+  // away at a range they never chose. There it waits for Compute, as it
+  // always did.
+  //
+  // Deferred a frame so the slot is laid out and Chart.js measures a real
+  // canvas, and skipped when the light curve hasn't landed yet — the user's
+  // Compute click will work once it has.
   function autoCompute(slot) {
     const panel = slot.querySelector("[data-pg-panel]");
     if (!panel || panel.dataset.pgAutoRan === "1") return;
+    if (panel.dataset.pgServer !== "1") return;
     const lcChart = window.lcGetChart && window.lcGetChart(panel.dataset.lcTarget);
     if (!lcChart) return;
     panel.dataset.pgAutoRan = "1";
@@ -1307,5 +1345,6 @@
     // Input selection, shared by both engines.
     isBandVisible, isUsablePoint, signedDiffFlux, visibleChannels,
     channelsParam, getDetDataByBand, currentMode, includeFp,
+    narrowRangeForFallback, FALLBACK_PMIN, FALLBACK_PMAX,
   };
 })();
