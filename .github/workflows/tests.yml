@@ -18,6 +18,14 @@ jobs:
       - name: Install dependencies
         run: poetry install --no-interaction
       - name: Run pytest (upstream ALeRCE calls are monkeypatched)
+        # EXPLORER_REQUIRE_FASTPERIOD turns "fastperiod is missing, skip" into
+        # a failure. fastperiod ships a Linux x86-64 wheel only, so the period
+        # search degrades to the in-browser engine wherever it is absent — a
+        # degradation that is correct on a developer's laptop and invisible in
+        # CI, where a runner that quietly moved to ARM would report green while
+        # testing only half the feature.
+        env:
+          EXPLORER_REQUIRE_FASTPERIOD: "1"
         run: poetry run pytest -q
 
   javascript:

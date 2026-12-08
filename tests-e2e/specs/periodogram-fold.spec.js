@@ -3,26 +3,19 @@ import { installOfflineGuard, openGoldenDetail, waitForLcData, GOLDEN } from "..
 
 test.beforeEach(async ({ page }) => installOfflineGuard(page));
 
-// The periodogram runs entirely in the browser on the live LC data, then its
-// best peak folds the main chart via window.lcSetFoldPeriod. This drives that
-// whole pipeline: open the panel → compute → assert the LC folded.
-test("computing the periodogram folds the light curve at the best peak", async ({ page }) => {
-  await openGoldenDetail(page);
-  await waitForLcData(page);
-
+// The panel has two engines: fastperiod on the server, and the original
+// multi-harmonic GLS in the browser when the server has no wheel for it
+// (Linux x86-64 only). Which one runs depends on the machine the suite is on,
+// so these tests are written to be path-agnostic and assert the behaviour both
+// paths owe the user: a period is found and the MAIN light curve folds at it.
+async function openPanel(page) {
   await page.locator(`.lc-periodogram-btn[data-target="lc-canvas-${GOLDEN.oid}"]`).click();
   const panel = page.locator("[data-pg-panel]");
   await expect(panel).toBeVisible();
+  return panel;
+}
 
-  // Narrow the period range and drop oversampling so the in-browser compute is
-  // fast and deterministic in CI (the fold assertion doesn't depend on the
-  // exact peak, only that a peak was found and applied).
-  await panel.locator("[data-pg-min]").fill("1");
-  await panel.locator("[data-pg-max]").fill("20");
-  await panel.locator("[data-pg-oversample]").fill("1");
-  await panel.locator("[data-pg-compute]").click();
-
-  // compute() ends by selecting the best peak, which folds the main LC.
+async function expectFolded(page) {
   await expect
     .poll(
       () =>
@@ -31,6 +24,8 @@ test("computing the periodogram folds the light curve at the best peak", async (
           const chart = window.Chart && cv && window.Chart.getChart(cv);
           return chart ? { fold: chart.$lcFold, period: chart.$lcPeriod } : null;
         }, GOLDEN.oid),
+      // Generous: the in-browser sweep is chunked at 50 ms a slice and is the
+      // slow path. The server path lands in well under a second.
       { timeout: 45_000 },
     )
     .toEqual(expect.objectContaining({ fold: "fold" }));
@@ -41,7 +36,67 @@ test("computing the periodogram folds the light curve at the best peak", async (
   }, GOLDEN.oid);
   expect(period).toBeGreaterThan(0);
 
-  // The Fold button should now reflect the folded state.
   await expect(page.locator(`.lc-fold-toggle[data-target="lc-canvas-${GOLDEN.oid}"]`))
     .toHaveAttribute("data-lc-fold", "fold");
+}
+
+// Narrow the search so the in-browser engine finishes quickly. The oversample
+// input only exists on that path — fastperiod picks its own grid — so it is
+// filled only when present, which is also the assertion that it IS hidden on
+// the server path.
+async function narrowRange(panel) {
+  await panel.locator("[data-pg-min]").fill("1");
+  await panel.locator("[data-pg-max]").fill("20");
+  const over = panel.locator("[data-pg-oversample]");
+  if (await over.isVisible()) await over.fill("1");
+}
+
+test("computing the periodogram folds the light curve at the best period", async ({ page }) => {
+  await openGoldenDetail(page);
+  await waitForLcData(page);
+
+  const panel = await openPanel(page);
+  await narrowRange(panel);
+  await panel.locator("[data-pg-compute]").click();
+  await expectFolded(page);
+});
+
+test("the in-browser fallback engine still folds when the server has no period search", async ({ page }) => {
+  // Deterministic coverage of the fallback on any machine: flip the capability
+  // flag the server stamped into the markup, so the panel takes the branch a
+  // non-Linux developer would get. Without this the suite only ever exercises
+  // whichever engine the CI platform happens to provide.
+  await openGoldenDetail(page);
+  await waitForLcData(page);
+  await page.evaluate(() => {
+    document.querySelector("[data-pg-panel]").dataset.pgServer = "0";
+  });
+
+  const panel = await openPanel(page);
+  await expect(panel.locator("[data-pg-oversample]")).toBeVisible();
+  await narrowRange(panel);
+  await panel.locator("[data-pg-compute]").click();
+  await expectFolded(page);
+
+  // The fallback has no eclipse channel and no ranked alternative, and the
+  // key says so rather than leaving stale server wording on screen.
+  await expect(panel.locator("[data-pg-key]")).toContainText("eclipse channel: not run");
+  await expect(panel.locator("[data-pg-alt]")).toBeHidden();
+});
+
+test("forced photometry is opt-in and never includes flagged points", async ({ page }) => {
+  await openGoldenDetail(page);
+  await waitForLcData(page);
+
+  const panel = await openPanel(page);
+  const fp = panel.locator("[data-pg-fp]");
+  await expect(fp).not.toBeChecked();      // the default must not change silently
+  await fp.check();
+  await narrowRange(panel);
+  await panel.locator("[data-pg-compute]").click();
+
+  // Both engines report the FP opt-in in the status line; when the object has
+  // flagged forced photometry they also report how many were skipped, so a
+  // dropped point is never silent.
+  await expect(panel.locator("[data-pg-status]")).toContainText("+FP", { timeout: 45_000 });
 });

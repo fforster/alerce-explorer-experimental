@@ -51,13 +51,25 @@ to anchor parametric overlays, so the displayed `Multiband_period` and
 the folding period can never disagree.
 
 **Periodogram.** Toggles into the position-residuals slot from the LC
-toolbar. Multi-band, multi-harmonic least-squares periodogram
-(Schwarzenberg-Czerny 1996; same family as P4J's MHAOV on the production
-pipeline): at each frequency it jointly fits an NH=4 Fourier model per
-band — own constant + own a_k/b_k for k=1…4 — by weighted least squares
-(in-place Cholesky on a 9×9 SPD normal-equations matrix) and sums χ²
-reductions across bands. Inputs are the surveys/bands currently visible
-in the LC legend; the status line lists the bands actually consumed
+toolbar, runs when it opens, and folds the main chart at what it finds.
+The search is **fastperiod** running server-side (`GET /htmx/periodogram`):
+a compiled multiband C core that generates candidates from the harmonic
+periodogram *and* from a separate eclipse channel, then ranks them by exact
+Fourier and box model fits penalised by parameter count. The reported period
+is therefore **often not the tallest peak** — on a detached eclipsing binary
+the tallest peak is usually at half the true period — so the ranked
+candidates are drawn on the curve as the explanation, each one clickable,
+alongside the alternative in the P/2–P–2P family. Detections feed it by
+default; **+FP** adds forced photometry, and points that failed the
+lsst-real quality criteria are never used. Each (survey, band) is its own
+channel, so ZTF g and LSST g are not pooled here the way the GP pools them.
+fastperiod publishes a Linux x86-64 wheel only; where it is absent the panel
+falls back to the original in-browser multi-harmonic GLS
+(Schwarzenberg-Czerny 1996; the family of P4J's MHAOV), which at each
+frequency jointly fits an NH=4 Fourier model per band by weighted least
+squares and sums χ² reductions across bands. Either way the inputs are the
+surveys/bands currently visible in the LC legend; the status line lists the
+bands actually consumed
 (e.g. `LSST: g r · ZTF: g`). Defaults to **Sci mag** input, draws a
 dashed reference line at the selected period plus a dotted line at the
 feature table's `Multiband_period`, and snaps clicks within 24 px of a
@@ -154,9 +166,12 @@ globals it exposes (see `tests-js/`). Coverage:
   (`projectModel`, `projectFluxModel`, `spmFlux_mJy`, `fleetMag`,
   `mjdEnvelope`), marker/label helpers — reached via the `window.__lcTest`
   hook the script exposes for tests
-- `periodogram.js` — the pure multi-harmonic LS core (`mhPowerAtFreq` +
-  `makeMhScratch`) and `findTopPeaks`, via `window.__pgTest`; the headline
-  test injects a sinusoid of known period and confirms it is recovered
+- `periodogram.js` — the fallback engine's multi-harmonic LS core
+  (`mhPowerAtFreq` + `makeMhScratch`) and `findTopPeaks`, via
+  `window.__pgTest`; the headline test injects a sinusoid of known period and
+  confirms it is recovered. `periodogram_server.test.js` covers the input
+  selection both engines share: the +FP opt-in, the flagged-point exclusion,
+  the ZTF `isdiffpos` sign and the channel list sent to the server
 - `selection.js` — cross-panel `setSelectedIdentifier` (state, survey-routed
   stamps dispatch, URL mirroring)
 - `radar.js` — probability radar data shaping (`buildData`, `scaleForGroup`
@@ -285,7 +300,8 @@ src/
     js/cosmology.js       Planck-2018 distance modulus
     js/dust.js            IRSA dust-proxy client for E(B-V)
     js/specz.js           VizieR spec-z loader (10 catalogs)
-    js/periodogram.js     Multi-band multi-harmonic LS periodogram (chunked compute,
+    js/periodogram.js     Period-search panel: calls /htmx/periodogram (fastperiod),
+                          falls back to its own multi-harmonic LS (chunked compute,
                           Cholesky solve per frequency per band; folds the main LC).
                           Inputs gated on the LC legend's band/survey visibility
                           (incl. cross-survey) so toggling LC bands changes the
