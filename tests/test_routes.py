@@ -2271,3 +2271,126 @@ def test_detail_without_the_flag_seeds_zero(client):
     r = client.get("/htmx/detail?oid=ZTF21abc&survey_id=ztf")
     assert 'data-include-legacy="0"' in r.text
     assert "include_legacy" not in r.headers["HX-Push-Url"]
+
+
+# ==========================================================================
+# /htmx/periodogram — the fastperiod-backed period search
+#
+# These monkeypatch the service, so they run identically with or without the
+# wheel installed; the numerics are covered in tests/test_periodogram.py.
+# ==========================================================================
+
+def _pg_bundle(**over):
+    from src.services import periodogram as pg
+    b = pg.unavailable("")
+    b.update({
+        "available": True, "message": "", "retry_local": False,
+        "period": 1.7, "alt_period": 3.4, "doubled": False,
+        "model": "rank1", "n_harmonics": 16,
+        "periodogram": {"period": [1.0, 2.0], "power": [0.2, 0.8]},
+        "dip_periodogram": None,
+        "candidates": [{"rank": 0, "period": 1.7, "score": 23258.6,
+                        "model": "rank1", "K": 16, "y": 0.8, "on_curve": True}],
+        "n_points": 220, "n_scanned": 31674, "thinned": True,
+    })
+    b.update(over)
+    return b
+
+
+def test_periodogram_endpoint_returns_inline_setResult(client, monkeypatch):
+    async def fake(**kw):
+        return _pg_bundle(oid=kw["oid"], survey=kw["survey"])
+
+    monkeypatch.setattr(
+        "src.routes.htmx.lightcurve_service.get_periodogram_bundle", fake)
+    r = client.get("/htmx/periodogram?oid=ZTF21abc&survey_id=ztf")
+    assert r.status_code == 200
+    assert "window.pgSetResult" in r.text
+    assert '"lc-canvas-ZTF21abc"' in r.text
+    assert '"available":true' in r.text
+    assert '"period":1.7' in r.text
+
+
+def test_periodogram_endpoint_echoes_the_request(client, monkeypatch):
+    """The client attributes a response by comparing these against the state
+    it asked from, so every one has to survive the round trip."""
+    seen = {}
+
+    async def fake(**kw):
+        seen.update(kw)
+        from src.services.lightcurve import canonical_channels, parse_channels
+        return _pg_bundle(
+            oid=kw["oid"], survey=kw["survey"], mode=kw["mode"],
+            pmin=kw["pmin"], pmax=kw["pmax"], include_fp=kw["include_fp"],
+            channels=canonical_channels(parse_channels(kw["channels"])),
+        )
+
+    monkeypatch.setattr(
+        "src.routes.htmx.lightcurve_service.get_periodogram_bundle", fake)
+    r = client.get("/htmx/periodogram?oid=X&survey_id=lsst&mode=sci_mag"
+                   "&pmin=1&pmax=20&include_fp=true&channels=lsst:g,lsst:r")
+    assert r.status_code == 200
+    assert seen["mode"] == "sci_mag" and seen["include_fp"] is True
+    assert '"mode":"sci_mag"' in r.text
+    assert '"include_fp":true' in r.text
+    assert '"channels":"lsst:g,lsst:r"' in r.text
+
+
+def test_periodogram_endpoint_never_500s_on_a_service_failure(client, monkeypatch):
+    async def boom(**kw):
+        raise RuntimeError("the C core fell over")
+
+    monkeypatch.setattr(
+        "src.routes.htmx.lightcurve_service.get_periodogram_bundle", boom)
+    r = client.get("/htmx/periodogram?oid=X&survey_id=lsst")
+    assert r.status_code == 200
+    assert '"available":false' in r.text
+    # retry_local defaults true: the browser's own engine might still manage.
+    assert '"retry_local":true' in r.text
+
+
+def test_periodogram_endpoint_rejects_an_unknown_survey(client):
+    assert client.get("/htmx/periodogram?oid=X&survey_id=nope").status_code == 400
+
+
+def test_periodogram_endpoint_clamps_a_hand_edited_range(client, monkeypatch):
+    seen = {}
+
+    async def fake(**kw):
+        seen.update(kw)
+        return _pg_bundle()
+
+    monkeypatch.setattr(
+        "src.routes.htmx.lightcurve_service.get_periodogram_bundle", fake)
+    # The service clamps; assert the route passes the raw values through to it
+    # rather than validating them itself, and that the failure path clamps too.
+    client.get("/htmx/periodogram?oid=X&survey_id=lsst&pmin=0&pmax=1e9")
+    assert seen["pmin"] == 0.0 and seen["pmax"] == 1e9
+
+    async def boom(**kw):
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(
+        "src.routes.htmx.lightcurve_service.get_periodogram_bundle", boom)
+    r = client.get("/htmx/periodogram?oid=X&survey_id=lsst&pmin=0&pmax=1e9")
+    from src.services import periodogram as pg
+    assert f'"pmin":{pg.PMIN_FLOOR}' in r.text
+    assert f'"pmax":{pg.PMAX_CEIL}' in r.text
+
+
+def test_periodogram_fragment_cannot_be_broken_out_of(client, monkeypatch):
+    """`tojson_compact` is a bare json.dumps and the fragment uses |safe, so a
+    client string echoed raw would close the <script>. Only whitelisted
+    (survey, band) pairs are ever echoed, so there is nothing to escape."""
+    async def fake(**kw):
+        from src.services.lightcurve import canonical_channels, parse_channels
+        return _pg_bundle(
+            channels=canonical_channels(parse_channels(kw["channels"])))
+
+    monkeypatch.setattr(
+        "src.routes.htmx.lightcurve_service.get_periodogram_bundle", fake)
+    r = client.get("/htmx/periodogram?oid=X&survey_id=lsst"
+                   "&channels=lsst:g%3C/script%3E%3Cscript%3Ealert(1)%3C/script%3E")
+    assert r.status_code == 200
+    assert "alert(1)" not in r.text
+    assert r.text.count("</script>") == 1

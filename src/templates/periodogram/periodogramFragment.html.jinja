@@ -1,0 +1,18 @@
+{#
+  Script-only fragment: the period-search result for one object, handed to the
+  panel's `pgSetResult`. Same shape as lightcurve/lcGpFragment.html.jinja —
+  the panel fetches it imperatively with htmx.ajax into a hidden slot, so there
+  is no markup to swap in, only a call.
+
+  `bundle` is a plain dict of JSON-safe values from services/periodogram.py.
+  Every string in it is server-derived or whitelisted (see
+  lightcurve.parse_channels): `tojson_compact` is a bare json.dumps and does
+  NOT escape `</script>`, so a raw client string must never reach this file.
+#}
+<script>
+(function () {
+  if (window.pgSetResult) {
+    window.pgSetResult("lc-canvas-{{ oid }}", {{ bundle|tojson_compact|safe }});
+  }
+})();
+</script>

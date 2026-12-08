@@ -28,6 +28,7 @@ from ..services import crossmatch as crossmatch_service
 from ..services import features as features_service
 from ..services import gp as gp_service
 from ..services import lightcurve as lightcurve_service
+from ..services import periodogram as periodogram_service
 from ..services import magstats as magstats_service
 from ..services import object_info as object_info_service
 from ..services import object_list as object_list_service
@@ -715,6 +716,13 @@ async def lightcurve(request: Request, oid: str, survey_id: str) -> HTMLResponse
             # gpimg that carries it, so the option is rendered only when the
             # server could actually honour it.
             "gp_kernels": gp_service.KERNELS,
+            # Whether the server can run a period search at all. False off
+            # Linux x86-64, where fastperiod has no wheel — the panel then
+            # never calls /htmx/periodogram and computes its in-browser
+            # multi-harmonic GLS instead. Stamped into the markup rather than
+            # probed at runtime so the fallback costs no round trip.
+            "pg_server": periodogram_service.available(),
+            "pg_engine": periodogram_service.engine_label(),
         },
     )
 
@@ -847,6 +855,65 @@ async def lc_gp(
     return templates.TemplateResponse(
         request,
         "lightcurve/lcGpFragment.html.jinja",
+        {"oid": oid, "bundle": bundle},
+    )
+
+
+@router.get("/htmx/periodogram", response_class=HTMLResponse)
+async def periodogram(
+    request: Request, oid: str, survey_id: str,
+    mode: str = periodogram_service.DEFAULT_MODE,
+    pmin: float | None = None, pmax: float | None = None,
+    include_fp: bool = False,
+    channels: str | None = None,
+    oversample: int | None = None,
+) -> HTMLResponse:
+    """Multiband period search for one object, handed to
+    `window.pgSetResult(canvasId, bundle)`.
+
+    The panel fires this when it opens and again on Compute. `mode` picks the
+    input domain (`diff_flux` — fastperiod's native input and the default —
+    `sci_flux` or `sci_mag`), `include_fp` adds forced photometry to the
+    detections, and `channels` is the comma-separated `"<survey>:<band>"` list
+    the light-curve legend currently shows. That last one has no server-side
+    source of truth: dataset visibility lives in the browser's Chart.js state,
+    so the client has to tell us. It is parsed against SURVEY_CONFIG and only
+    the canonical whitelisted form is ever echoed back — see
+    `lightcurve.parse_channels`, and note that the fragment embeds the bundle
+    in an inline <script> through a bare `json.dumps`.
+
+    `pmin`/`pmax` are clamped into fastperiod's [0.025, 1000] d envelope
+    before the call rather than bounded by a timeout, because `asyncio.wait_for`
+    abandons only the wait: a C scan already running keeps its pool slot until
+    it returns. `oversample` is accepted and echoed for cache-key symmetry
+    with the in-browser fallback, and is deliberately unused — fastperiod
+    chooses its own grid and returns the periodogram exactly as scanned, so
+    that the candidates and the curve come from one pass.
+
+    Any failure — including fastperiod being absent, which is the normal state
+    off Linux x86-64 — returns an `available=false` bundle rather than an
+    error, and the panel falls back to its in-browser multi-harmonic GLS."""
+    _validate_survey(survey_id)
+    try:
+        bundle = await lightcurve_service.get_periodogram_bundle(
+            survey=survey_id, oid=oid, mode=mode, pmin=pmin, pmax=pmax,
+            include_fp=include_fp, channels=channels, oversample=oversample,
+        )
+    except Exception:
+        log.exception("periodogram failed")
+        lo, hi = periodogram_service.clamp_period_range(pmin, pmax)
+        bundle = periodogram_service.unavailable(
+            "Period search failed.",
+            oid=oid, survey=survey_id, mode=mode, pmin=lo, pmax=hi,
+            include_fp=bool(include_fp),
+            channels=lightcurve_service.canonical_channels(
+                lightcurve_service.parse_channels(channels)
+            ),
+            oversample=int(oversample or 0),
+        )
+    return templates.TemplateResponse(
+        request,
+        "periodogram/periodogramFragment.html.jinja",
         {"oid": oid, "bundle": bundle},
     )
 
