@@ -533,6 +533,7 @@ def _iter_band_points(
     GP's alone, which is why it lives here and not in `_iter_points`: the
     period search is happy to use a band whose wavelength nobody configured."""
     wl = SC(survey).band_wavelengths
+    signed = flux_key == "flux"
     for name, p in _iter_points(bundle, key):
         lam = wl.get(name)
         if lam is None:
@@ -541,6 +542,13 @@ def _iter_band_points(
         flux = p.get(flux_key)
         if mjd is None or flux is None:
             continue
+        # ZTF reports |difference flux| with the direction in `isdiffpos`;
+        # LSST's is already signed and carries isdiffpos=None. Fitting the
+        # rectified value makes the GP chase a mirrored light curve, and —
+        # worse — disagree with the points it is drawn over, which the chart
+        # now signs too. Science flux is a real flux and is left alone.
+        if signed and p.get("isdiffpos") == -1:
+            flux = -flux
         yield name, lam, mjd, flux, p.get(eflux_key)
 
 

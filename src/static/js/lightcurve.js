@@ -476,8 +476,32 @@
   // computed from the symmetric flux error (flux ± eFlux) and then
   // converted — the faint side may go to +∞ when (flux − eFlux) ≤ 0,
   // which the renderer draws as an arrow reaching the chart edge.
+  // ZTF reports |difference flux|: `psf_flux` is derived from `magpsf`, which
+  // is a magnitude and therefore positive, and the direction of the residual
+  // lives in `isdiffpos` (+1 brightening, −1 dimming). LSST difference flux is
+  // already signed and carries isdiffpos = null.
+  //
+  // Without this, a dimming epoch is drawn as a brightening of the same size
+  // — and on a variable star that is most of the light curve: ZTF17aaansag has
+  // 554 of 980 detections at isdiffpos = −1, every one of them mirrored about
+  // zero. The same correction is applied to the period-search input, in
+  // services/periodogram.py::value_and_error.
+  //
+  // Science flux is a real flux and needs none of this.
+  function signedDiffFlux(p) {
+    return p.flux == null ? null : p.flux * (p.isdiffpos === -1 ? -1 : 1);
+  }
+
   function projectPoint(p, axisMode, sourceMode, distMod, extMag, offsetMag) {
-    const flux = sourceMode === "sci" ? p.sci_flux : p.flux;
+    // Mag mode deliberately keeps |difference flux|. A negative difference has
+    // no AB magnitude at all, and ZTF's own `magpsf` IS the magnitude of the
+    // absolute difference — so the Diff × Mag view shows the size of the
+    // residual and leaves its direction to Diff × Flux, which is the view that
+    // can represent it. Signing it here would instead delete 57% of the points
+    // on the object above.
+    const flux = sourceMode === "sci"
+      ? p.sci_flux
+      : (axisMode === "mag" ? p.flux : signedDiffFlux(p));
     const eFlux = sourceMode === "sci" ? p.e_sci_flux : p.e_flux;
     if (flux == null) return null;
     const A = extMag || 0;
@@ -3395,6 +3419,8 @@
   // Chart.js canvas. Not used by any runtime code path.
   window.__lcTest = {
     projectPoint, foldDataset, mjdToUtcString, pointStyleFor, surveyLabel, withAlpha,
+    // ZTF's |difference flux| → signed difference flux.
+    signedDiffFlux,
     // Parametric-overlay math (SPM / FLEET model evaluators + the shared
     // mag/flux → axis projection the overlays reuse from the detection path).
     projectModel, projectFluxModel, spmFlux_mJy, fleetMag, mjdEnvelope,

@@ -1053,3 +1053,41 @@ def test_parse_channels_cannot_smuggle_markup():
 
 def test_parse_channels_caps_the_token_count():
     assert parse_channels(",".join(["lsst:g"] * 5000)) == {("lsst", "g")}
+
+
+def test_gp_input_signs_ztf_difference_flux():
+    """ZTF reports |difference flux| with the direction in isdiffpos. Fitting
+    the rectified value makes the GP chase a mirrored light curve and disagree
+    with the points it is drawn over, which the chart signs."""
+    from src.services.lightcurve import _iter_band_points
+
+    bundle = {"bands": [{"name": "g", "points": [
+        {"mjd": 1.0, "flux": 500.0, "e_flux": 10.0, "isdiffpos": -1},
+        {"mjd": 2.0, "flux": 500.0, "e_flux": 10.0, "isdiffpos": 1},
+    ]}]}
+    got = [f for _, _, _, f, _ in
+           _iter_band_points(bundle, "ztf", "bands", "flux", "e_flux")]
+    assert got == [-500.0, 500.0]
+
+
+def test_gp_input_leaves_science_flux_alone():
+    """Science flux is a real flux; isdiffpos says nothing about it."""
+    from src.services.lightcurve import _iter_band_points
+
+    bundle = {"bands": [{"name": "g", "points": [
+        {"mjd": 1.0, "sci_flux": 900.0, "e_sci_flux": 20.0, "isdiffpos": -1},
+    ]}]}
+    got = [f for _, _, _, f, _ in
+           _iter_band_points(bundle, "ztf", "bands", "sci_flux", "e_sci_flux")]
+    assert got == [900.0]
+
+
+def test_gp_input_leaves_lsst_signed_flux_alone():
+    from src.services.lightcurve import _iter_band_points
+
+    bundle = {"bands": [{"name": "g", "points": [
+        {"mjd": 1.0, "flux": -500.0, "e_flux": 10.0, "isdiffpos": None},
+    ]}]}
+    got = [f for _, _, _, f, _ in
+           _iter_band_points(bundle, "lsst", "bands", "flux", "e_flux")]
+    assert got == [-500.0]
