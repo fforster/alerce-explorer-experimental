@@ -19,6 +19,8 @@ import logging
 from statistics import median
 from typing import Any
 
+import numpy as np
+
 from . import alerce_client
 from . import executors
 from . import fp_flags
@@ -785,15 +787,47 @@ async def _fit_cross_survey_aligned(
     has almost no curve to recover. So each (survey, band) series is shifted
     onto a common level first and ONE fit runs over the pool.
 
-    The shift is a difference of medians, taken against whichever survey's
-    frame the band is kept in, so the pooled band stays on a real survey's
-    level (and so the zero-anchored standardization keeps its meaning —
-    `per_band_scale=False` pins the mean at 0 and divides by the pooled RMS
-    about zero). A median over a folded cycle estimates the level without
-    being dragged by eclipse depth or a flare the way a mean would be; it is
-    only as good as the phase coverage behind it, and it is computed for both
-    surveys either way, so the frame choice moves the pair bodily up or down
-    rather than changing how well they are brought together.
+    **The step is measured between the two surveys' own GP curves, at the
+    same phases.** A difference of raw medians — the first thing this did —
+    only estimates a reference step if both surveys sampled the folded cycle
+    the same way. They do not: ZTF and LSST observe on different cadences and
+    in different seasons, so each survey's median is taken over its own
+    mixture of phases, and whatever real variability sits between those
+    mixtures is folded into the "reference" step and then subtracted from the
+    data as if it were an instrumental offset. On an eclipsing binary that is
+    the eclipse itself, weighted by who happened to observe during it.
+
+    So each (survey, band) series is fitted on its own first — a single-band
+    GP in the same phase space, same kernel — and the shift is the
+    **inverse-variance-weighted median of the difference between the two
+    posterior means**, evaluated on the shared phase grid (every folded fit
+    grids on `linspace(0, 1, 300)`, so the two are directly comparable).
+    Comparing curves instead of samples is what removes the cadence from the
+    estimate.
+
+    Two guards, both the user's point that only an overlap can measure this:
+      * a phase counts only where **both** surveys have a point within their
+        own fitted ℓ_t of it, wrapped across 0/1. Beyond ℓ_t the posterior is
+        not informed by data; it is the zero-anchored prior, and differencing
+        two priors measures nothing. Using each fit's own fitted length scale
+        keeps this self-tuning rather than another constant.
+      * the weights are 1/(σ_a² + σ_b²), the variance of the difference
+        itself, so a phase the GPs are less sure about counts for less — a
+        soft version of the same judgement, with no threshold to pick.
+    A **weighted median** rather than a weighted mean: what remains after the
+    masking is bandpass mismatch and real one-sided events, which are
+    outliers, not noise.
+
+    With fewer than `_ALIGN_MIN_SUPPORT` supported phases, or if either
+    single-band fit fails, there is nothing to compare and the pair falls back
+    to the difference of medians — reported as such in `align_method`, so a
+    strip can say which estimate it is showing rather than implying the
+    better one.
+
+    The band is kept in whichever survey's frame the shift is measured
+    against, so the pooled band stays on a real survey's level (and so the
+    zero-anchored standardization keeps its meaning — `per_band_scale=False`
+    pins the mean at 0 and divides by the pooled RMS about zero).
 
     For a TRANSIENT the two medians already agree, so the shifts come out
     near zero and this is close to a no-op — which is the point: the
@@ -823,7 +857,13 @@ async def _fit_cross_survey_aligned(
     (LSST u/z/y under a ZTF primary) is in its own survey's frame, which is
     also the only offset that exists for it.
     """
-    groups, offsets, frames = _assemble_gp_series_aligned(sources, primary=primary)
+    # The alignment now fits a GP per (survey, band) to measure the step, so
+    # the assembly is itself CPU-bound and belongs on the CPU pool — not on
+    # the event loop, and not on `to_thread`'s shared default (trap #19).
+    groups, offsets, frames, methods = await executors.run_cpu(
+        _assemble_gp_series_aligned, sources,
+        primary=primary, fold_period=fold_period, kernel=kernel,
+    )
     if not groups:
         return gp_service._unavailable(
             "No difference photometry available for a folded fit.", kernel
@@ -843,21 +883,133 @@ async def _fit_cross_survey_aligned(
         g["align_offsets"] = offsets.get(g["band"], {})
     fit["aligned"] = True
     fit["align_by_survey"] = offsets
+    fit["align_method"] = methods
     fit["surveys"] = sorted({n for o in offsets.values() for n in o})
     return fit
 
 
+#: Grid phases that must be covered by BOTH surveys before their GP curves
+#: are differenced. Of 300, so this is 3% of the cycle — enough that the
+#: weighted median is a statistic rather than one grid point's noise, and
+#: small enough that a brief shared window still counts.
+_ALIGN_MIN_SUPPORT = 10
+
+
+#: A grid phase counts as constrained by a survey when its posterior standard
+#: deviation has fallen to this fraction of the band's PRIOR one — i.e. the
+#: data have removed 1 - 0.2² = 96% of the prior variance there. Scale-free,
+#: and it needs no notion of distance: a phase far from every point reverts
+#: to the prior by construction, whatever shape the cadence has.
+#:
+#: 0.2 is where the three cases separate cleanly. Measured on the synthetic
+#: pair in `tests/test_lightcurve.py`, counting supported phases out of 300:
+#:
+#:     fraction        disjoint arcs   straddling cadences   full coverage
+#:     0.5                        11                   100             300
+#:     0.2                         0                    46             300
+#:
+#: At 0.5 — "half the prior", which sounds conservative — two arcs on
+#: opposite sides of the cycle still scrape a dozen phases, because a fitted
+#: ℓ_t at its 0.3-cycle cap reaches across the gap from both sides and meets
+#: itself in the middle. Those phases are extrapolation on both curves at
+#: once, which is exactly what must not be allowed to measure a level. That
+#: reach is also why a phase WINDOW sized by ℓ_t cannot do this job at all:
+#: two arcs on a circle are never more than half a cycle apart, so any ℓ_t
+#: near the cap always finds "overlap" at the midpoint of the gap.
+_ALIGN_SUPPORT_PRIOR_FRACTION = 0.2
+
+
+def _weighted_median(values: "np.ndarray", weights: "np.ndarray") -> float:
+    """The value where the sorted cumulative weight first reaches half."""
+    order = np.argsort(values)
+    v, w = values[order], weights[order]
+    cum = np.cumsum(w)
+    return float(v[int(np.searchsorted(cum, 0.5 * cum[-1]))])
+
+
+def _fit_one(cell: dict[str, Any], band: str, survey: str, *,
+             fold_period: float, kernel: str) -> dict[str, Any] | None:
+    """A single-band folded GP over one (survey, band) series, used only to
+    measure the reference step against another survey's curve."""
+    fit = gp_service.fit_multiband_gp(
+        [{
+            "survey": survey, "surveys": [survey], "band": band,
+            "lambda_eff": cell["lam"], "mjd": cell["mjd"],
+            "flux": cell["flux"], "eflux": cell["eflux"],
+        }],
+        fold_period=fold_period, per_band_scale=False, kernel=kernel,
+    )
+    if not fit.get("available") or not fit.get("grid"):
+        return None
+    g = fit["grid"][0]
+    lt = (fit.get("hyperparams") or {}).get("l_t_days")
+    try:
+        lt = float(lt)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(lt) or lt <= 0:
+        return None
+    prior = g.get("flux_prior_std")
+    try:
+        prior = float(prior)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(prior) or prior <= 0:
+        return None
+    return {
+        "phase": np.asarray(g["mjd"], dtype=float),
+        "mean": np.asarray(g["flux_mean"], dtype=float),
+        "std": np.asarray(g["flux_std"], dtype=float),
+        # What the posterior spread would be with no data at all — the yardstick
+        # for whether a phase is constrained. See gp.py.
+        "prior_std": prior,
+        "l_t": lt,
+    }
+
+
+def _shift_from_curves(ref: dict[str, Any], other: dict[str, Any]) -> float | None:
+    """The reference step between two per-survey GP curves of one band:
+    the inverse-variance-weighted median of `other - ref`, over the phases
+    both surveys actually constrain. `None` when they constrain too few.
+    """
+    if len(ref["phase"]) != len(other["phase"]):
+        return None                       # not the same grid; refuse to guess
+    # Constrained by data = the posterior has pulled well clear of the prior.
+    # Required of BOTH surveys: differencing a curve against another survey's
+    # prior would read that prior's zero as a reference step.
+    support = np.ones(len(ref["phase"]), dtype=bool)
+    for f in (ref, other):
+        support &= f["std"] <= _ALIGN_SUPPORT_PRIOR_FRACTION * f["prior_std"]
+    if int(support.sum()) < _ALIGN_MIN_SUPPORT:
+        return None
+    d = other["mean"][support] - ref["mean"][support]
+    var = other["std"][support] ** 2 + ref["std"][support] ** 2
+    # A zero variance would be a posterior with no spread at all; floor it
+    # rather than divide by it, and fall back to a flat weighting if the whole
+    # supported stretch comes back that way.
+    w = np.where(var > 0, 1.0 / np.where(var > 0, var, 1.0), 0.0)
+    if not np.isfinite(w).any() or w.sum() <= 0:
+        w = np.ones_like(d)
+    ok = np.isfinite(d) & np.isfinite(w)
+    if int(ok.sum()) < _ALIGN_MIN_SUPPORT:
+        return None
+    shift = _weighted_median(d[ok], w[ok])
+    return shift if np.isfinite(shift) else None
+
+
 def _assemble_gp_series_aligned(
-    sources: list[tuple[str, dict[str, Any]]], *, primary: str
+    sources: list[tuple[str, dict[str, Any]]], *, primary: str,
+    fold_period: float, kernel: str,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, float]],
-           dict[str, str]]:
+           dict[str, str], dict[str, dict[str, str]]]:
     """`_assemble_gp_series` for difference flux, with each survey's reference
     level removed before the pooling.
 
     Returns the pooled groups, `{band: {survey: shift}}` — the amount
-    SUBTRACTED from each survey's points — and `{band: frame survey}`, the
-    survey whose level each pooled band ended up on (its own shift is 0 by
-    construction, and the fitted curve comes back on that level).
+    SUBTRACTED from each survey's points — `{band: frame survey}`, the survey
+    whose level each pooled band ended up on (its own shift is 0 by
+    construction, and the fitted curve comes back on that level), and
+    `{band: {survey: "gp" | "median"}}`, how each shift was measured.
 
     The frame is the **primary survey** for every band it has, and the band's
     own survey otherwise. The alignment is a difference of medians either way,
@@ -889,6 +1041,7 @@ def _assemble_gp_series_aligned(
     groups: list[dict[str, Any]] = []
     offsets: dict[str, dict[str, float]] = {}
     frames: dict[str, str] = {}
+    methods: dict[str, dict[str, str]] = {}
     for name, surveys in bands.items():
         # Prefer the primary survey's frame; fall back to the best-sampled
         # one, whose phase coverage makes its median the most trustworthy
@@ -902,13 +1055,36 @@ def _assemble_gp_series_aligned(
         g = {"band": name, "mjd": [], "flux": [], "eflux": []}
         wl: dict[str, float] = {}
         offsets[name] = {}
+        methods[name] = {}
+        # One single-band fit per survey, so the step can be read off the
+        # curves at matching phases rather than off two differently-sampled
+        # medians. Only worth it where there is a second survey to compare to.
+        curves: dict[str, dict[str, Any] | None] = {}
+        if len(surveys) > 1:
+            for survey in surveys:
+                try:
+                    curves[survey] = _fit_one(
+                        cells[(name, survey)], name, survey,
+                        fold_period=fold_period, kernel=kernel,
+                    )
+                except Exception as e:  # pragma: no cover - solver tolerance
+                    log.warning("gp align: %s %s fit failed: %s", survey, name, e)
+                    curves[survey] = None
         for survey in surveys:
             c = cells[(name, survey)]
-            shift = (
-                0.0 if survey == ref
-                else float(median(c["flux"])) - ref_level
-            )
+            shift: float | None = 0.0 if survey == ref else None
+            method = "ref" if survey == ref else "median"
+            if shift is None and curves.get(ref) and curves.get(survey):
+                shift = _shift_from_curves(curves[ref], curves[survey])
+                if shift is not None:
+                    method = "gp"
+            if shift is None:
+                # No shared phase coverage (or a fit that would not converge):
+                # the curves cannot measure the step, so fall back to the
+                # difference of medians and say so.
+                shift = float(median(c["flux"])) - ref_level
             offsets[name][survey] = shift
+            methods[name][survey] = method
             wl[survey] = c["lam"]
             g["mjd"].extend(c["mjd"])
             g["flux"].extend(v - shift for v in c["flux"])
@@ -916,7 +1092,7 @@ def _assemble_gp_series_aligned(
         g["surveys"] = sorted(wl)
         g["lambda_eff"] = sum(wl.values()) / len(wl)
         groups.append(g)
-    return groups, offsets, frames
+    return groups, offsets, frames, methods
 
 
 # --------------------------------------------------------------------------
