@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from statistics import median
 from typing import Any
 
 from . import alerce_client
@@ -654,10 +655,12 @@ async def get_lc_gp_bundle(
     cross-survey counterpart — maps each band to its central wavelength, and
     fits one joint GP over (time, wavelength); see `services/gp.py`. The flux
     fitted follows the client's display mode: difference flux by default,
-    science flux when `science` is set (and always when folded — folding only
-    makes sense on the science light curve). When `fold_period` is given the
-    fit is done in phase space. The cross-survey lookup is wrapped so a failure
-    there still yields a single-survey fit.
+    science flux when `science` is set. When `fold_period` is given the fit is
+    done in phase space, and `science` is honoured there too — a folded
+    *difference*-flux fit is the right overlay for a periodic transient-flux
+    signal (an eclipsing binary's difference light curve folds just as well as
+    its science one), so folding no longer implies science. The cross-survey
+    lookup is wrapped so a failure there still yields a single-survey fit.
 
     `dr` folds the ZTF Data Release archival photometry into the fit, using the
     same cone (`ra`/`dec`/`dr_radius`) the toolbar's DR button searched, so the
@@ -688,11 +691,14 @@ async def get_lc_gp_bundle(
     if isinstance(xbundle, dict) and xbundle.get("survey"):
         sources.append((xbundle["survey"], xbundle))
 
-    # Fit science flux when the client is in Sci mode, and always when folded
-    # (folding only makes sense on the science light curve); else difference
-    # flux, the alert-native value.
+    # Fit science flux when the client is in Sci mode; else difference flux,
+    # the alert-native value. Folding is an INDEPENDENT axis: it chooses the
+    # domain the fit runs in (phase vs time), not which flux is fitted. It
+    # used to force science flux, which left the folded chart's most common
+    # view — a variable star folded in difference flux — with no overlay at
+    # all.
+    use_science = bool(science)
     folding = fold_period is not None and fold_period > 0
-    use_science = bool(science) or folding
 
     # DR rides along only in science mode, for the same reason the chart hides
     # it in Diff mode: archival photometry has no difference flux. `use_dr` is
@@ -719,25 +725,198 @@ async def get_lc_gp_bundle(
     # band), so we standardize all bands by one global scale rather than per
     # band — otherwise a band with no data near an epoch reverts to its own
     # mean instead of following the bands that have gone to zero. Science flux
-    # (and the folded fit) keeps per-band standardization. See gp.fit_multiband_gp.
+    # keeps per-band standardization. The regime follows the FLUX, not the fold
+    # state: a folded difference-flux fit still has a physical zero to anchor
+    # on, and `gp.fit_multiband_gp` takes the two as independent parameters.
     # The fit is CPU-bound and this route is served from the event loop, so run
     # it in a worker thread: gpimg releases the GIL for the whole solve, so the
     # loop keeps serving other requests instead of stalling behind it.
     # It goes on the *CPU* pool, not the default `to_thread` one, which the
     # ~20-call crossmatch batch saturates on a 2-vCPU box — that is what made a
     # 1.3 s fit take a minute on a freshly opened object. See services/executors.py.
-    result = await executors.run_cpu(
-        gp_service.fit_multiband_gp,
-        _assemble_gp_series(sources, science=use_science),
-        fold_period=fold_period,
-        per_band_scale=use_science,
-        kernel=kernel,
-    )
+    #
+    # A FOLDED DIFFERENCE fit first aligns each survey's reference level, then
+    # fits the pool once. See `_fit_cross_survey_aligned` for why.
+    if folding and not use_science and len(sources) > 1:
+        result = await _fit_cross_survey_aligned(
+            sources, primary=survey, fold_period=fold_period, kernel=kernel,
+        )
+    else:
+        result = await executors.run_cpu(
+            gp_service.fit_multiband_gp,
+            _assemble_gp_series(sources, science=use_science),
+            fold_period=fold_period,
+            per_band_scale=use_science,
+            kernel=kernel,
+        )
+        result["per_survey_grid"] = False
     result["oid"] = oid
     result["science"] = use_science
     result["dr"] = use_dr
     result["n_dr"] = n_dr
     return result
+
+
+async def _fit_cross_survey_aligned(
+    sources: list[tuple[str, dict[str, Any]]], *, primary: str,
+    fold_period: float, kernel: str,
+) -> dict[str, Any]:
+    """One folded difference-flux GP over all surveys, their reference levels
+    aligned away first.
+
+    Difference flux is measured against each survey's OWN template, so for a
+    PERSISTENT object (a variable star, an AGN — anything already present in
+    the reference image) the two surveys' `g` differ by whatever their
+    references differ by. Measured on ZTF17aaansag: ZTF g has median
+    -124,502 nJy against LSST g's -557,900 — **433,000 nJy apart** for the
+    same star over the same phases.
+
+    Pooled raw and then FOLDED, that lands two populations on top of each
+    other at every phase, and no smooth curve passes through a bimodal cloud.
+    The fit's only escape is to shorten the correlation length until
+    neighbouring phases decorrelate and let the jitter absorb the rest, which
+    is exactly what it did: l_t pinned at the 0.02-cycle floor of
+    `_PHASE_LS_BOUNDS` with jitter 0.330. The overlay came out visibly,
+    wrongly oscillatory.
+
+    The fix is to remove the step, not the pooling. Fitting each survey on its
+    own would also give each a sane l_t, but it throws away the joint fit that
+    is the whole point of this GP — and the bands that need it most are the
+    sparse ones: ZTF i has ~50 points against LSST i's ~570, and on its own it
+    has almost no curve to recover. So each (survey, band) series is shifted
+    onto a common level first and ONE fit runs over the pool.
+
+    The shift is the difference of medians against the band's best-sampled
+    survey, which keeps that survey's own frame (and so the zero-anchored
+    standardization's meaning — `per_band_scale=False` pins the mean at 0 and
+    divides by the pooled RMS about zero). A median over a folded cycle
+    estimates the level without being dragged by eclipse depth or a flare the
+    way a mean would be; it is only as good as the phase coverage behind it,
+    which is why the best-sampled survey is the one everything else moves to
+    rather than the other way round.
+
+    For a TRANSIENT the two medians already agree, so the shifts come out
+    near zero and this is close to a no-op — which is the point: the
+    correction has to be the thing that is wrong (a reference level), not a
+    thing that is right (the physical zero a transient's difference flux is
+    anchored on).
+
+    Scoped by the caller to the folded difference fit, and only when there is
+    more than one survey. Unfolded, the same offset is far less damaging —
+    the surveys largely occupy different stretches of the time axis, so a
+    reference step reads as a slow trend the kernel can absorb rather than as
+    a contradiction at a fixed coordinate — and in SCIENCE flux there is no
+    reference at all.
+
+    The grid is expanded back out to one entry per (survey, band): the same
+    curve, each copy carrying its own survey's level and `survey` field, so
+    the client draws it on the points it belongs to. `flux_std` is shared,
+    because a shift does not change the posterior spread.
+    """
+    groups, offsets = _assemble_gp_series_aligned(sources)
+    if not groups:
+        return gp_service._unavailable(
+            "No difference photometry available for a folded fit.", kernel
+        )
+    fit = await executors.run_cpu(
+        gp_service.fit_multiband_gp, groups,
+        fold_period=fold_period, per_band_scale=False, kernel=kernel,
+    )
+    if not fit.get("available") or not fit.get("grid"):
+        return fit
+
+    # Expand: one curve per (survey, band), each put back on its own level.
+    grid: list[dict[str, Any]] = []
+    for g in fit["grid"]:
+        per_survey = offsets.get(g["band"]) or {}
+        for name in sorted(per_survey, key=lambda n: (n != primary, n)):
+            shift = per_survey[name]
+            grid.append({
+                **g,
+                "survey": name,
+                "surveys": [name],
+                "flux_mean": [v + shift for v in g["flux_mean"]],
+                "align_offset": shift,
+            })
+    fit["grid"] = grid
+    fit["per_survey_grid"] = True
+    fit["aligned"] = True
+    fit["align_by_survey"] = offsets
+    fit["surveys"] = sorted({n for o in offsets.values() for n in o})
+    # The colour panel keys its bands by NAME and would silently keep whichever
+    # duplicate came last, so point it at one survey's copies. The covariances
+    # are the joint fit's and a shift does not change them, so any choice is
+    # internally consistent; take the survey contributing the most bands, since
+    # the panel's whole output is colours BETWEEN bands (under a ZTF primary
+    # the primary offers gri — two colours — where LSST offers ugrizy, five).
+    counts: dict[str, int] = {}
+    for g in grid:
+        counts[g["survey"]] = counts.get(g["survey"], 0) + 1
+    fit["cov_survey"] = max(
+        counts, key=lambda n: (counts[n], n == primary), default=primary
+    )
+    fit["n_bands"] = len(grid)
+    return fit
+
+
+def _assemble_gp_series_aligned(
+    sources: list[tuple[str, dict[str, Any]]]
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, float]]]:
+    """`_assemble_gp_series` for difference flux, with each survey's reference
+    level removed before the pooling.
+
+    Returns the pooled groups and `{band: {survey: shift}}` — the amount
+    SUBTRACTED from each survey's points, which the caller adds back to the
+    fitted curve so every copy lands on the photometry it describes. The
+    band's best-sampled survey gets 0 by construction: everything else moves
+    onto its frame. See `_fit_cross_survey_aligned` for why.
+    """
+    # (band, survey) -> rows, plus the per-survey central wavelength.
+    cells: dict[tuple[str, str], dict[str, Any]] = {}
+    for survey, bundle in sources:
+        for key in ("bands", "forced_phot_bands"):
+            for name, lam, mjd, flux, eflux in _iter_band_points(
+                bundle, survey, key, "flux", "e_flux"
+            ):
+                c = cells.get((name, survey))
+                if c is None:
+                    c = cells[(name, survey)] = {
+                        "lam": lam, "mjd": [], "flux": [], "eflux": [],
+                    }
+                c["mjd"].append(mjd)
+                c["flux"].append(flux)
+                c["eflux"].append(eflux)
+
+    bands: dict[str, list[str]] = {}
+    for name, survey in cells:
+        bands.setdefault(name, []).append(survey)
+
+    groups: list[dict[str, Any]] = []
+    offsets: dict[str, dict[str, float]] = {}
+    for name, surveys in bands.items():
+        # The frame is the best-sampled survey's: it has the phase coverage
+        # that makes its median a trustworthy level, and leaving it unmoved
+        # keeps the pooled band on the scale most of its points are already on.
+        ref = max(surveys, key=lambda sv: len(cells[(name, sv)]["flux"]))
+        ref_level = float(median(cells[(name, ref)]["flux"]))
+        g = {"band": name, "mjd": [], "flux": [], "eflux": []}
+        wl: dict[str, float] = {}
+        offsets[name] = {}
+        for survey in surveys:
+            c = cells[(name, survey)]
+            shift = (
+                0.0 if survey == ref
+                else float(median(c["flux"])) - ref_level
+            )
+            offsets[name][survey] = shift
+            wl[survey] = c["lam"]
+            g["mjd"].extend(c["mjd"])
+            g["flux"].extend(v - shift for v in c["flux"])
+            g["eflux"].extend(c["eflux"])
+        g["surveys"] = sorted(wl)
+        g["lambda_eff"] = sum(wl.values()) / len(wl)
+        groups.append(g)
+    return groups, offsets
 
 
 # --------------------------------------------------------------------------

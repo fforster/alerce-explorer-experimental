@@ -197,7 +197,7 @@ def _standardize(
 ) -> dict[str, tuple[float, float]]:
     """Per-band (mean, scale) the fit runs in. Two regimes:
 
-    Per-band (science flux, and the folded fit): subtract each band's mean and
+    Per-band (science flux): subtract each band's mean and
     divide by its own scatter, so every band enters the kernel at ~unit
     variance. Without this a band whose flux varies orders of magnitude more
     than another would dominate the single shared amplitude A, and the
@@ -268,6 +268,10 @@ def fit_multiband_gp(
     wraps around the 0/1 boundary, and the returned grid spans one phase cycle
     [0, 1] (the `mjd` field then carries phase, and `folded`/`period` are set).
     Otherwise it's the time-domain fit and the grid spans the MJD range.
+    `fold_period` and `per_band_scale` are independent: folding picks the
+    *domain* of the fit, standardization follows the *flux* being fitted, and a
+    folded difference-flux fit (a variable star on the folded Diff chart) uses
+    the phase domain with the zero-anchored global scale.
 
     `kernel` picks the time kernel — "matern32" (default) or "matern52" when
     the installed gpimg carries it. Both are exact; 5/2 has twice-differentiable
