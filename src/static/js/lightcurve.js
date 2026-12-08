@@ -1072,14 +1072,6 @@
     // table. Show the kernel's two length scales (time + wavelength), the
     // amplitude, and the learned jitter, plus the data size that fed the fit.
     if (isGpOverlay(key)) {
-      // Folded GP is only defined in Sci mode (it fits the science light
-      // curve) — nudge the user there instead of showing a stale/empty strip.
-      if (chart.$lcFold === "fold" && chart.$lcPeriod > 0 && chart.$lcSource !== "sci") {
-        strip.innerHTML =
-          `GP&nbsp;&nbsp;<span style="color:#888">folding needs Sci flux mode — switch Diff→Sci</span>`;
-        strip.classList.remove("tw-hidden");
-        return;
-      }
       const gp = chart.$lcGp;
       const hp = gp && gp.hyperparams;
       if (!gp || !gp.available || !hp || chart.$lcGpKey !== gpDesiredKey(chart)) {
@@ -2296,9 +2288,9 @@
       if (c.resetZoom) c.resetZoom("none");
       applyModes(c);
       cacheAndPushLcState(c);
-      // Folding on/off — and, while folded, Diff↔Sci — change which GP variant
-      // is needed (folded GP fits the folded *science* light curve, allowed
-      // only in Sci mode). Swap to the matching fit.
+      // Folding on/off and Diff↔Sci each change which GP variant is needed —
+      // the fold domain (phase vs time) and the flux fitted are independent,
+      // and all four combinations are real fits. Swap to the matching one.
       if ((spec.chartProp === "$lcFold" || spec.chartProp === "$lcSource")
           && isGpOverlay(c.$lcOverlay)) ensureGpLoaded(c);
     });
@@ -3153,30 +3145,37 @@
     }
   }
 
-  // Which GP variant the chart currently needs. A variant is
-  // "<kernel>|<what was fit>[+dr]" — the fit follows the chosen kernel, the
-  // display mode and whether the DR overlay is on, so what is fitted is always
-  // what is plotted:
-  //   "<k>|time"    — unfolded, Diff mode: time-domain fit of difference flux.
-  //   "<k>|sci"     — unfolded, Sci mode: time-domain fit of science flux.
-  //   "<k>|fold:P"  — folded (Sci only): phase-domain fit of the science flux
-  //                   at period P (folding only makes sense on the science
-  //                   light curve, so it's gated to Sci mode).
-  //   …+dr          — the ZTF DR archival points are on screen and in the fit
-  //                   (science mode only — DR has no difference flux).
-  //   null          — folded but not in Sci mode: no valid GP to show.
+  // Which GP variant the chart currently needs. A variant is the "|"-joined
+  // list of the four things that change what gets fitted — so what is fitted
+  // is always what is plotted:
+  //   "<kernel>"   — matern32 / matern52, the time kernel.
+  //   "diff"|"sci" — which flux: the alert-native difference flux, or the
+  //                  science (corrected/total) flux the Sci toggle shows.
+  //   "fold:P"     — present only while folded: the fit runs in PHASE space at
+  //                  period P. Orthogonal to the flux: a folded difference-flux
+  //                  fit is a perfectly good overlay (and the usual one on a
+  //                  variable star), which is why this is its own token rather
+  //                  than a flavour of "sci".
+  //   "dr"         — present only while the ZTF DR archival points are on screen
+  //                  and therefore in the fit (science mode only — DR carries
+  //                  no difference flux).
+  // So: "matern32|diff", "matern52|sci|dr", "matern32|diff|fold:0.73".
   // ensureGpLoaded fetches/caches per key so switching kernels, Diff↔Sci,
   // folding, toggling DR or picking a new period swaps to the matching fit —
   // and switching back is instant, since the earlier fit is still cached under
   // its own key. Keys derive from the same chart.$lcPeriod Number on both
   // request and response, so they round-trip-match exactly.
+  function gpVariantKey(kernel, science, foldPeriod, dr) {
+    const parts = [kernel, science ? "sci" : "diff"];
+    if (foldPeriod > 0) parts.push("fold:" + foldPeriod);
+    if (dr) parts.push("dr");
+    return parts.join("|");
+  }
+
   function gpDesiredKey(chart) {
-    const k = gpKernelOf(chart) + "|";
-    const dr = gpDrActive(chart) ? "+dr" : "";
-    if (chart.$lcFold === "fold" && chart.$lcPeriod > 0) {
-      return chart.$lcSource === "sci" ? k + "fold:" + chart.$lcPeriod + dr : null;
-    }
-    return k + (chart.$lcSource === "sci" ? "sci" : "time") + dr;
+    const folded = chart.$lcFold === "fold" && chart.$lcPeriod > 0 ? chart.$lcPeriod : 0;
+    return gpVariantKey(
+      gpKernelOf(chart), chart.$lcSource === "sci", folded, gpDrActive(chart));
   }
 
   // The key a returned bundle represents — derived from its OWN kernel /
@@ -3188,10 +3187,9 @@
   // cone-search found anything, so a DR fit with zero archival points still
   // comes back under the key the chart is waiting on.
   function gpBundleKey(bundle) {
-    const k = ((bundle && bundle.kernel) || GP_DEFAULT_KERNEL) + "|";
-    const dr = (bundle && bundle.dr) ? "+dr" : "";
-    if (bundle && bundle.folded) return k + "fold:" + bundle.period + dr;
-    return k + (bundle && bundle.science ? "sci" : "time") + dr;
+    const b = bundle || {};
+    return gpVariantKey(
+      b.kernel || GP_DEFAULT_KERNEL, !!b.science, b.folded ? b.period : 0, !!b.dr);
   }
 
   // The GP's time length scale in DAYS, whatever space the fit ran in.
@@ -3226,7 +3224,7 @@
     const oid = chart.canvas.id.replace(/^lc-canvas-/, "");
     const want = gpDesiredKey(chart);
     const have = chart.$lcGp && chart.$lcGpKey === want;
-    const loading = want != null && chart.$lcGpInflight && chart.$lcGpInflight.has(want);
+    const loading = chart.$lcGpInflight && chart.$lcGpInflight.has(want);
     setGpStatus(oid, isGpOverlay(chart.$lcOverlay) && !have && !!loading);
   }
 
@@ -3235,11 +3233,10 @@
   // instantly; otherwise fires the deferred /htmx/lc_gp fragment (with
   // &fold_period when folded) into the hidden slot — the fragment is a
   // script-only call to lcSetGp. GP is the priciest overlay, so it's never
-  // fetched eagerly. A null desired key (folded + not Sci) fetches nothing.
+  // fetched eagerly.
   function ensureGpLoaded(chart) {
     if (!chart) return;
     const want = gpDesiredKey(chart);
-    if (want == null) { refreshGpSpinner(chart); return; }   // folded needs Sci
     if (chart.$lcGpKey === want && chart.$lcGp) return;       // already showing it
     const cache = chart.$lcGpCache || (chart.$lcGpCache = {});
     if (cache[want]) {                                        // fitted before — reuse
@@ -3255,19 +3252,21 @@
     const slot = document.getElementById(`lc-gp-slot-${oid}`);
     const base = slot && slot.dataset.gpUrl;
     if (!base || !(window.htmx && typeof window.htmx.ajax === "function")) return;
-    // Variant → query params: folded carries the period (science implied
-    // server-side); unfolded Sci asks for science flux; unfolded Diff is bare.
-    // The kernel is only sent when it isn't the default, so the 3/2 request is
-    // byte-identical to the one this endpoint has always received.
-    const sep = want.indexOf("|");
-    const kernel = want.slice(0, sep);
-    let mode = want.slice(sep + 1);
-    const withDr = mode.endsWith("+dr");
-    if (withDr) mode = mode.slice(0, -3);
+    // Variant → query params, read from the same chart state the key was
+    // built from rather than parsed back out of the key string. `science` and
+    // `fold_period` are independent parameters on both sides, so a folded Diff
+    // fit asks for exactly that.
+    // The kernel is only sent when it isn't the default, and `science` only
+    // when set, so the plain 3/2 Diff request stays byte-identical to the one
+    // this endpoint has always received.
+    const kernel = gpKernelOf(chart);
+    const withDr = gpDrActive(chart);
     let url = base;
     if (kernel !== GP_DEFAULT_KERNEL) url += "&kernel=" + encodeURIComponent(kernel);
-    if (mode.startsWith("fold:")) url += "&fold_period=" + encodeURIComponent(chart.$lcPeriod);
-    else if (mode === "sci") url += "&science=1";
+    if (chart.$lcSource === "sci") url += "&science=1";
+    if (chart.$lcFold === "fold" && chart.$lcPeriod > 0) {
+      url += "&fold_period=" + encodeURIComponent(chart.$lcPeriod);
+    }
     // DR is fetched server-side rather than posted up from here: the cone is
     // small and memoized, so the fit reuses the very request the DR button
     // already made instead of shipping thousands of archival points back up.

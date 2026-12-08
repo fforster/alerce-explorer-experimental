@@ -849,6 +849,64 @@ def test_gp_bundle_dr_flag_survives_a_failed_cone_search(monkeypatch):
     assert out["available"] is True        # the alert photometry still fits
 
 
+def _record_fit(monkeypatch):
+    """Capture the arguments get_lc_gp_bundle hands the fitter, without fitting.
+
+    What matters here is the pairing of `fold_period` with `per_band_scale` and
+    the echoed `science` — not the numerics, which `tests/test_gp.py` covers.
+    """
+    import src.services.lightcurve as lc_mod
+
+    calls: list[dict] = []
+
+    def fake_fit(series, **kw):
+        calls.append({"series": series, **kw})
+        return {"available": True, "grid": [], "cov_offdiag": {},
+                "hyperparams": {}, "kernel": kw.get("kernel"),
+                "folded": bool(kw.get("fold_period")),
+                "period": kw.get("fold_period"), "n_points": 0, "n_bands": 0}
+
+    monkeypatch.setattr(lc_mod.gp_service, "fit_multiband_gp", fake_fit)
+    return calls
+
+
+def test_folding_does_not_force_science_flux(monkeypatch):
+    """A folded fit in Diff mode fits DIFFERENCE flux, in phase space.
+
+    Folding used to imply science flux, which left the most common folded view
+    — a variable star folded in Diff — with no overlay at all. The fold period
+    picks the fit's *domain*; `science` picks the flux. They are independent.
+    """
+    import src.services.lightcurve as lc_mod
+
+    _gp_bundle_env(monkeypatch)
+    calls = _record_fit(monkeypatch)
+    out = asyncio.run(lc_mod.get_lc_gp_bundle(
+        survey="ztf", oid="ZTF1", fold_period=0.7289, science=False,
+    ))
+    assert out["science"] is False         # echoed back as asked, so the
+    assert out["folded"] is True          # client can key its cache on both
+    assert calls[0]["fold_period"] == 0.7289
+    # Standardization follows the FLUX, not the fold: difference flux has a
+    # physical zero in every band, folded or not, so it stays zero-anchored.
+    assert calls[0]["per_band_scale"] is False
+    # ...and the flux handed over is the difference flux, not sci_flux (9000).
+    assert calls[0]["series"][0]["flux"][0] == 500.0
+
+
+def test_a_folded_science_fit_still_standardizes_per_band(monkeypatch):
+    import src.services.lightcurve as lc_mod
+
+    _gp_bundle_env(monkeypatch)
+    calls = _record_fit(monkeypatch)
+    out = asyncio.run(lc_mod.get_lc_gp_bundle(
+        survey="ztf", oid="ZTF1", fold_period=0.7289, science=True,
+    ))
+    assert out["science"] is True
+    assert calls[0]["per_band_scale"] is True
+    assert calls[0]["series"][0]["flux"][0] == 9000.0
+
+
 def test_gp_bundle_clamps_a_hand_edited_dr_radius(monkeypatch):
     import src.services.lightcurve as lc_mod
 

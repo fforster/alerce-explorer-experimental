@@ -654,10 +654,12 @@ async def get_lc_gp_bundle(
     cross-survey counterpart — maps each band to its central wavelength, and
     fits one joint GP over (time, wavelength); see `services/gp.py`. The flux
     fitted follows the client's display mode: difference flux by default,
-    science flux when `science` is set (and always when folded — folding only
-    makes sense on the science light curve). When `fold_period` is given the
-    fit is done in phase space. The cross-survey lookup is wrapped so a failure
-    there still yields a single-survey fit.
+    science flux when `science` is set. When `fold_period` is given the fit is
+    done in phase space, and `science` is honoured there too — a folded
+    *difference*-flux fit is the right overlay for a periodic transient-flux
+    signal (an eclipsing binary's difference light curve folds just as well as
+    its science one), so folding no longer implies science. The cross-survey
+    lookup is wrapped so a failure there still yields a single-survey fit.
 
     `dr` folds the ZTF Data Release archival photometry into the fit, using the
     same cone (`ra`/`dec`/`dr_radius`) the toolbar's DR button searched, so the
@@ -688,11 +690,13 @@ async def get_lc_gp_bundle(
     if isinstance(xbundle, dict) and xbundle.get("survey"):
         sources.append((xbundle["survey"], xbundle))
 
-    # Fit science flux when the client is in Sci mode, and always when folded
-    # (folding only makes sense on the science light curve); else difference
-    # flux, the alert-native value.
-    folding = fold_period is not None and fold_period > 0
-    use_science = bool(science) or folding
+    # Fit science flux when the client is in Sci mode; else difference flux,
+    # the alert-native value. Folding is an INDEPENDENT axis: it chooses the
+    # domain the fit runs in (phase vs time), not which flux is fitted. It
+    # used to force science flux, which left the folded chart's most common
+    # view — a variable star folded in difference flux — with no overlay at
+    # all.
+    use_science = bool(science)
 
     # DR rides along only in science mode, for the same reason the chart hides
     # it in Diff mode: archival photometry has no difference flux. `use_dr` is
@@ -719,7 +723,9 @@ async def get_lc_gp_bundle(
     # band), so we standardize all bands by one global scale rather than per
     # band — otherwise a band with no data near an epoch reverts to its own
     # mean instead of following the bands that have gone to zero. Science flux
-    # (and the folded fit) keeps per-band standardization. See gp.fit_multiband_gp.
+    # keeps per-band standardization. The regime follows the FLUX, not the fold
+    # state: a folded difference-flux fit still has a physical zero to anchor
+    # on, and `gp.fit_multiband_gp` takes the two as independent parameters.
     # The fit is CPU-bound and this route is served from the event loop, so run
     # it in a worker thread: gpimg releases the GIL for the whole solve, so the
     # loop keeps serving other requests instead of stalling behind it.
