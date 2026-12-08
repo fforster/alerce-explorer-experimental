@@ -1469,6 +1469,48 @@
     return best > 0 ? best : 1;
   }
 
+  // The GP's measured reference step, when it is the right thing to centre a
+  // difference-flux axis on — `{shifts: {band: {survey: nJy}}, frames: {band:
+  // survey}}`, else null.
+  //
+  // WHY the Offset should defer to it: both surveys' g share one stack slot
+  // (the rank is the band letter's — see computeOffsetMap), so what decides
+  // whether they land on top of each other is the per-(survey, band) centring
+  // statistic. min/median/mean/max of each series are not estimators of a
+  // reference step: each is taken over whatever phases that survey happened
+  // to observe, so on an eclipsing binary one survey's median can sit inside
+  // the eclipse and the other's outside, and the two curves separate by the
+  // difference in coverage. The GP measures the step between the two surveys'
+  // own posterior curves at matching phases, where both are pinned by data
+  // (lightcurve.py::_shift_from_curves) — which is the same quantity, properly
+  // estimated. Using it here is also what makes the merged GP curve land on
+  // every survey's points at once rather than only on its frame's.
+  //
+  // Scoped tightly, because a shift is only a constant under these conditions:
+  //   * ADDITIVE regime only (Diff × Flux). The shift is a flux; in Diff × Mag
+  //     it is not a constant offset at all, and there is nothing to apply.
+  //   * the bundle must describe what is on screen — folded, difference, this
+  //     period. Deliberately NOT keyed on kernel or DR: the step is a property
+  //     of the photometry, not of the fit's smoothness, so switching kernels
+  //     must not jolt the points sideways.
+  // Note it does NOT require the GP overlay to still be selected. The shifts
+  // stay the best estimate available once measured, and reverting to the
+  // weaker statistic on deselect would move every non-frame survey's points
+  // for no reason the user could see.
+  function gpAlignmentForOffset(chart, sourceMode, additive) {
+    if (!additive || sourceMode !== "diff") return null;
+    const gp = chart.$lcGp;
+    if (!gp || !gp.available || !gp.aligned || !gp.align_by_survey) return null;
+    if (!gp.folded || gp.science) return null;
+    if (!(chart.$lcFold === "fold" && chart.$lcPeriod > 0)) return null;
+    if (Number(gp.period) !== Number(chart.$lcPeriod)) return null;
+    const frames = {};
+    for (const g of gp.grid || []) {
+      if (g && g.band && g.align_survey) frames[g.band] = g.align_survey;
+    }
+    return Object.keys(frames).length ? { shifts: gp.align_by_survey, frames } : null;
+  }
+
   function computeOffsetMap(chart, axisMode, sourceMode, extByBand, distMod) {
     if (chart.$lcOffset !== "on") return new Map();
     const center = chart.$lcOffsetCenter || "median";
@@ -1482,8 +1524,9 @@
     // g band gets one Δ wherever its photometry came from. In difference
     // mode each (survey, band) is pooled on its own: see offsetKeyFor.
     const primary = chart.$lcSurvey || "";
-    const pool = new Map();    // key → number[]
-    const bandOf = new Map();  // key → band letter (the rank is per BAND)
+    const pool = new Map();     // key → number[]
+    const bandOf = new Map();   // key → band letter (the rank is per BAND)
+    const surveyOf = new Map(); // key → survey (which GP shift applies)
     const addBands = (bands, survey) => {
       for (const b of bands || []) {
         const ext = (extByBand || {})[b.name] || 0;
@@ -1492,7 +1535,11 @@
           : magsOfBand(b, sourceMode, ext);
         if (!mags.length) continue;
         const key = offsetKeyFor(survey, b.name, sourceMode);
-        if (!pool.has(key)) { pool.set(key, []); bandOf.set(key, b.name); }
+        if (!pool.has(key)) {
+          pool.set(key, []);
+          bandOf.set(key, b.name);
+          surveyOf.set(key, survey);
+        }
         const arr = pool.get(key);
         for (const m of mags) arr.push(m);
       }
@@ -1517,10 +1564,32 @@
     // than in magnitudes, so that one number means the same thing ("this much
     // separation per rank") on either axis and survives a Flux↔Mag toggle.
     const unit = additive ? robustFluxScale(pool) : 1;
+    const align = gpAlignmentForOffset(chart, sourceMode, additive);
     const raws = [];
     for (const [key, mags] of pool) {
       const band = bandOf.get(key);
-      const C = statOf(mags, center);
+      // Centre every survey of a band on the FRAME survey's statistic plus the
+      // GP's measured step, so one estimate places them all and the chosen
+      // min/median/mean/max still decides where the stack slot sits. Falls
+      // back to this series' own statistic when there is no measured step —
+      // no GP loaded, a band it did not fit, a survey it never saw.
+      let C = null;
+      if (align) {
+        const frame = align.frames[band];
+        const shift = (align.shifts[band] || {})[surveyOf.get(key)];
+        const framePool = frame == null
+          ? null : pool.get(offsetKeyFor(frame, band, sourceMode));
+        if (framePool && framePool.length && shift != null && isFinite(shift)) {
+          // `shift` is raw nJy; the pooled sample has been through
+          // 10^(0.4(A+μ)) (fluxesOfBand). The factor is per BAND, so it is the
+          // same for the frame and for this survey — scale the step into the
+          // sample's units rather than mixing the two.
+          const scale = Math.pow(
+            10, 0.4 * (((extByBand || {})[band] || 0) + (distMod || 0)));
+          C = statOf(framePool, center) + shift * scale;
+        }
+      }
+      if (C == null) C = statOf(mags, center);
       // The rank is the BAND's, so two surveys' g share one stack slot and
       // are brought together by their own centring rather than held apart.
       const rank = BAND_RANK[band] != null ? BAND_RANK[band] : 0;
