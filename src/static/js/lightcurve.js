@@ -193,6 +193,27 @@
     return !!(p && p.flag_step);
   }
 
+  // How many forced-photometry rows this chart holds that carry a quality
+  // flag, counted over BOTH the primary object and its cross-survey
+  // counterpart.
+  //
+  // It counts the RAW rows (`$lcRaw` / `$lcXRaw`), never the drawn datasets,
+  // and that is the whole point: hiding flagged points removes them from the
+  // datasets, so a count taken there would read zero the instant the toggle
+  // is on — and the legend row that offers to turn it back off would vanish
+  // with it. Counting the raw rows also keeps the number steady across the
+  // Flux/Mag and Diff/Sci toggles, which can make an individual row
+  // unprojectable without making it un-flagged.
+  function countFlaggedRows(chart) {
+    let n = 0;
+    for (const raw of [chart.$lcRaw, chart.$lcXRaw]) {
+      for (const band of (raw && raw.fpBands) || []) {
+        for (const p of band.points || []) if (isFlagged(p)) n += 1;
+      }
+    }
+    return n;
+  }
+
   const errorBarPlugin = {
     id: "lcErrorBars",
     afterDatasetsDraw(chart) {
@@ -1718,6 +1739,17 @@
             // like Chart.js's default.
             onClick: (_e, legendItem, legend) => {
               const ci = legend.chart;
+              // Flagged forced-photometry toggle: a synthetic legend row (no
+              // dataset) that filters the flagged points out of the plot.
+              // Draw-only — the GP excluded them server-side before they ever
+              // reached the browser, so no fit moves. applyModes rebuilds the
+              // datasets through the same path every other toggle uses, and
+              // updates the chart itself.
+              if (legendItem.$flagToggle) {
+                ci.$lcHideFlagged = !ci.$lcHideFlagged;
+                applyModes(ci);
+                return;
+              }
               // DR histogram-strip toggle: a synthetic legend row (no dataset)
               // that shows/hides the marginal strip without touching the DR
               // points themselves. Reclaim / re-reserve the right padding so
@@ -1953,6 +1985,39 @@
                     }
                     ordered.push(...items);
                   }
+                }
+                // Forced-photometry quality flags (services/fp_flags.py): one
+                // clickable row that hides or shows the grey flagged points.
+                // Rendered only when this object has some, so an object with
+                // clean photometry — or a deployment with no flag artifact —
+                // gets no dead affordance.
+                //
+                // It stands on its own rather than joining an "<Survey> FP:"
+                // group, which it otherwise belongs to semantically. Hiding
+                // flagged points filters them out of the FP datasets, so an
+                // object whose FP is *entirely* flagged loses its FP group on
+                // the first click; a row inside that group would disappear
+                // along with it and leave no way to unhide. Standing apart,
+                // the row is always there to click back. It is also a filter
+                // rather than a series, so it should not be swept up by the
+                // group header's hide-all.
+                //
+                // The swatch mirrors the marks it governs: a hollow triangle
+                // (FP's shape) in the same grey the flagged markers use.
+                const nFlagged = countFlaggedRows(ch);
+                if (nFlagged) {
+                  const flagHidden = !!ch.$lcHideFlagged;
+                  ordered.push({
+                    text: `flagged (${nFlagged})`,
+                    fillStyle: "transparent",
+                    strokeStyle: flagHidden ? DIMMED : FLAGGED_COLOR,
+                    lineWidth: 1,
+                    pointStyle: "triangle",
+                    fontColor: flagHidden ? DIMMED : TEXT,
+                    hidden: false,
+                    $flagToggle: true,
+                    // No datasetIndex — onClick routes on $flagToggle.
+                  });
                 }
                 return ordered;
               },
@@ -2823,7 +2888,6 @@
     scope.querySelectorAll(".lc-redshift-input").forEach(bindRedshiftInput);
     scope.querySelectorAll(".lc-ebv-input").forEach(bindEbvInput);
     scope.querySelectorAll(".lc-dr-toggle").forEach(bindDrButton);
-    scope.querySelectorAll(".lc-flag-toggle").forEach(bindFlagButton);
     scope.querySelectorAll(".lc-dr-alpha").forEach(bindDrAlphaSlider);
     scope.querySelectorAll(".lc-overlay-select").forEach(bindOverlaySelect);
     scope.querySelectorAll(".lc-offset-toggle").forEach(bindOffsetToggle);
@@ -2856,50 +2920,9 @@
   // toggled in the meantime (z, ebv, mode, source, fold, overlay).
   // --- forced-photometry quality flags -------------------------------------
 
-  function bindFlagButton(btn) {
-    if (btn.dataset.lcBound === "1") return;
-    btn.dataset.lcBound = "1";
-    btn.addEventListener("click", () => {
-      const canvasId = btn.dataset.target;
-      const hidden = btn.dataset.lcFlagged === "hidden";
-      window.lcSetHideFlagged(canvasId, !hidden);
-      paintFlagButton(btn, !hidden);
-    });
-  }
-
-  function paintFlagButton(btn, hidden) {
-    const n = btn.dataset.lcFlagCount || "0";
-    btn.dataset.lcFlagged = hidden ? "hidden" : "shown";
-    btn.textContent = hidden ? `flagged hidden (${n})` : `flagged shown (${n})`;
-    btn.title = hidden
-      ? `${n} unreliable forced-photometry points are hidden. Click to show them.`
-      : `${n} forced-photometry points failed the lsst-real quality criteria. `
-        + "They are drawn grey and are already excluded from the GP fit; "
-        + "click to hide them from the plot.";
-    // Mirror the "active" styling the other toolbar toggles use.
-    btn.classList.toggle("tw-bg-accent", hidden);
-    btn.classList.toggle("tw-text-bg-primary", hidden);
-    btn.classList.toggle("tw-bg-bg-secondary", !hidden);
-    btn.classList.toggle("tw-text-text-muted", !hidden);
-  }
-
-  // Called when the deferred FP bundle lands: reveal the control only if this
-  // object actually has flagged points.
-  window.lcRenderFlagToggle = function (chart) {
-    const canvasId = chart.canvas && chart.canvas.id;
-    if (!canvasId) return;
-    const btn = document.querySelector(`.lc-flag-toggle[data-target="${canvasId}"]`);
-    if (!btn) return;
-    const wrap = btn.closest(".lc-flag-wrap");
-    const n = chart.$lcNFlagged || 0;
-    if (wrap) wrap.classList.toggle("tw-hidden", n === 0);
-    if (n === 0) return;
-    btn.dataset.lcFlagCount = String(n);
-    paintFlagButton(btn, !!chart.$lcHideFlagged);
-  };
-
-  // Draw-only flagged-point visibility. Exposed so the toolbar checkbox (and
-  // tests) can drive it without reaching into chart internals.
+  // Draw-only flagged-point visibility. The in-chart control is a legend row
+  // (see `$flagToggle` in the legend's generateLabels / onClick); this is the
+  // programmatic door, for tests and for sibling modules.
   window.lcSetHideFlagged = function (canvasId, hide) {
     const canvas = document.getElementById(canvasId);
     const chart = canvas && charts.get(canvas);
@@ -2913,7 +2936,11 @@
     const chart = canvas && charts.get(canvas);
     if (!chart) return null;
     return {
-      nFlagged: chart.$lcNFlagged || 0,
+      // The count the legend row shows: raw rows across both surveys, so it
+      // can't disagree with what the user is reading off the chart.
+      nFlagged: countFlaggedRows(chart),
+      // What the server reported for the primary object, for reference.
+      nFlaggedReported: chart.$lcNFlagged || 0,
       hidden: !!chart.$lcHideFlagged,
       labels: chart.$lcFlagLabels || {},
     };
@@ -2927,12 +2954,12 @@
       bands: bundle.bands || [],
       fpBands: bundle.forced_phot_bands || [],
     };
-    // Forced-photometry quality flags. `n_fp_flagged === 0` (no list for this
-    // survey, or no artifact deployed) means the toolbar control stays hidden
-    // entirely — no empty affordance for a feature that has no data.
+    // Forced-photometry quality flags. The server's count is kept for
+    // reference, but the legend row derives its own from the raw rows (see
+    // countFlaggedRows) so it also covers a cross-survey counterpart's
+    // flagged points and survives the toggle being on.
     chart.$lcFlagLabels = bundle.fp_flag_labels || {};
     chart.$lcNFlagged = bundle.n_fp_flagged || 0;
-    if (window.lcRenderFlagToggle) window.lcRenderFlagToggle(chart);
     // The v2 merge is when ZTF science flux actually arrives — re-evaluate
     // whether Sci is usable for this object (fall back to Diff if not).
     updateSourceAvailability(chart);
@@ -2965,6 +2992,15 @@
       fpBands: bundle.forced_phot_bands || [],
     };
     chart.$lcXOid = bundle.oid || null;
+    // The counterpart's forced photometry carries quality flags of its own,
+    // and on a ZTF detail view it is the ONLY flagged photometry on the chart
+    // (ZTF has no flag list yet, so the primary bundle ships no labels). Fold
+    // the cross-survey labels in, primary wins on a clash, or the tooltip on
+    // a grey cross-survey point degrades to a bare "step 5" while the legend
+    // is advertising "flagged (86)".
+    chart.$lcFlagLabels = Object.assign(
+      {}, bundle.fp_flag_labels || {}, chart.$lcFlagLabels || {},
+    );
     updateSourceAvailability(chart);
     applyModes(chart);
     emitDataChanged(chart);
@@ -3368,5 +3404,8 @@
     // variant keys that decide whether an arriving fit is the one on screen.
     isGpOverlay, gpKernelOf, gpDrActive, gpDesiredKey, gpBundleKey,
     gpLengthScaleDays,
+    // Forced-photometry quality flags: the predicate and the raw-row count
+    // the legend's "flagged (N)" row is built from.
+    isFlagged, countFlaggedRows,
   };
 })();

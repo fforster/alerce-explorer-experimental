@@ -231,7 +231,15 @@ These are the traps — read the referenced sections in `../ALeRCE_explorer/CLAU
     - **`_iter_band_points` is the single place the exclusion happens.** Skipping flagged points
       there is what keeps them out of the GP *and* the colour-evolution panel, which derives from
       the GP grid rather than from the light curve. The chart still draws them, marked, so the
-      exclusion is visible rather than silent; the "flagged" toolbar button is **draw-only**.
+      exclusion is visible rather than silent; the "flagged (N)" control is **draw-only**.
+    - **That control is a legend row, not a toolbar button**, and it deliberately stands on its
+      own instead of joining the `<Survey> FP:` group it belongs to semantically. Hiding flagged
+      points filters them out of the FP datasets, so an object whose forced photometry is
+      *entirely* flagged loses its FP group on the first click — a row inside that group would
+      disappear with it and leave no way to unhide. For the same reason its count comes from
+      `countFlaggedRows`, which reads the RAW `$lcRaw`/`$lcXRaw` rows and never the drawn
+      datasets; a count taken there reads zero exactly when the toggle is on. Both properties
+      are locked by `tests-js/lightcurve_flags.test.js`.
     - Per-point marking goes through `pointBorderColor` (an array), never `borderColor` — the
       legend swatch and the error-bar plugin both read `borderColor` off the dataset, and it must
       stay a scalar. Adding a `$kind: "fp_bad"` dataset instead would break the band-visibility
