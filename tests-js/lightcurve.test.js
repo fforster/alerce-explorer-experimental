@@ -494,23 +494,38 @@ describe("GP overlay — kernel selection", () => {
   });
 
   test("the variant key carries the kernel alongside the display mode", () => {
-    expect(T.gpDesiredKey(chart("gp"))).toBe("matern32|time");
-    expect(T.gpDesiredKey(chart("gp52"))).toBe("matern52|time");
+    expect(T.gpDesiredKey(chart("gp"))).toBe("matern32|diff");
+    expect(T.gpDesiredKey(chart("gp52"))).toBe("matern52|diff");
     expect(T.gpDesiredKey(chart("gp52", { $lcSource: "sci" }))).toBe("matern52|sci");
     expect(T.gpDesiredKey(chart("gp52", {
       $lcSource: "sci", $lcFold: "fold", $lcPeriod: 2.5,
-    }))).toBe("matern52|fold:2.5");
+    }))).toBe("matern52|sci|fold:2.5");
   });
 
-  test("folding outside Sci mode still has no valid variant", () => {
-    expect(T.gpDesiredKey(chart("gp52", { $lcFold: "fold", $lcPeriod: 2.5 }))).toBe(null);
+  // Folding and the flux are independent axes: the fold period picks the
+  // DOMAIN of the fit (phase vs time), not which flux is fitted. A folded
+  // difference-flux overlay is the usual one on a variable star, so all four
+  // combinations are real fits and each gets its own cache slot.
+  test("folding in Diff mode is its own variant, not a dead end", () => {
+    const folded = chart("gp52", { $lcFold: "fold", $lcPeriod: 2.5 });
+    expect(T.gpDesiredKey(folded)).toBe("matern52|diff|fold:2.5");
+    // ...and it cannot be confused with the folded SCIENCE fit of the same
+    // object at the same period, which is a different fit of different data.
+    expect(T.gpDesiredKey(folded))
+      .not.toBe(T.gpDesiredKey(chart("gp52", {
+        $lcFold: "fold", $lcPeriod: 2.5, $lcSource: "sci",
+      })));
   });
 
   test("a bundle is keyed by the kernel it reports, not the one now selected", () => {
-    expect(T.gpBundleKey({ kernel: "matern52", science: false })).toBe("matern52|time");
+    expect(T.gpBundleKey({ kernel: "matern52", science: false })).toBe("matern52|diff");
     expect(T.gpBundleKey({ kernel: "matern52", science: true })).toBe("matern52|sci");
+    expect(T.gpBundleKey({ kernel: "matern52", folded: true, period: 2.5, science: true }))
+      .toBe("matern52|sci|fold:2.5");
+    // A folded DIFF bundle is attributed to the folded Diff key, so it is
+    // adopted on the folded Diff chart and nowhere else.
     expect(T.gpBundleKey({ kernel: "matern52", folded: true, period: 2.5 }))
-      .toBe("matern52|fold:2.5");
+      .toBe(T.gpDesiredKey(chart("gp52", { $lcFold: "fold", $lcPeriod: 2.5 })));
   });
 
   test("a bundle with no kernel field reads as the default kernel", () => {
@@ -549,20 +564,24 @@ describe("GP overlay — ZTF DR in the fit", () => {
   });
 
   test("the variant key marks a DR fit apart from the same fit without it", () => {
-    expect(T.gpDesiredKey(chart())).toBe("matern32|sci+dr");
+    expect(T.gpDesiredKey(chart())).toBe("matern32|sci|dr");
     expect(T.gpDesiredKey(chart({ $lcDrShown: false }))).toBe("matern32|sci");
-    expect(T.gpDesiredKey(chart({ $lcOverlay: "gp52" }))).toBe("matern52|sci+dr");
+    expect(T.gpDesiredKey(chart({ $lcOverlay: "gp52" }))).toBe("matern52|sci|dr");
     expect(T.gpDesiredKey(chart({ $lcFold: "fold", $lcPeriod: 2.5 })))
-      .toBe("matern32|fold:2.5+dr");
+      .toBe("matern32|sci|fold:2.5|dr");
   });
 
   test("Diff mode never asks for DR, however the button is set", () => {
-    expect(T.gpDesiredKey(chart({ $lcSource: "diff" }))).toBe("matern32|time");
+    expect(T.gpDesiredKey(chart({ $lcSource: "diff" }))).toBe("matern32|diff");
+    // Including while folded — the folded Diff fit is a real variant now, and
+    // it still must not claim archival points the chart isn't drawing.
+    expect(T.gpDesiredKey(chart({ $lcSource: "diff", $lcFold: "fold", $lcPeriod: 2.5 })))
+      .toBe("matern32|diff|fold:2.5");
   });
 
   test("a bundle is keyed by the dr flag it reports", () => {
     expect(T.gpBundleKey({ kernel: "matern32", science: true, dr: true }))
-      .toBe("matern32|sci+dr");
+      .toBe("matern32|sci|dr");
     expect(T.gpBundleKey({ kernel: "matern32", science: true, dr: false }))
       .toBe("matern32|sci");
     // A DR fit whose cone-search found nothing still answers the key the

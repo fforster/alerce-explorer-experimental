@@ -100,7 +100,11 @@ residuals; mutually exclusive toggles.
 **More overlays and tools.** A multi-band **Gaussian-Process** fit (ICM +
 wavelength kernel, lazy-loaded via `/htmx/lc_gp`) and **parametric-fit
 overlays** (SPM / FLEET / TDE-tail) draw over the LC and re-project through
-every active Flux/Mag × Diff/Sci × App/Abs × Obs/Der × Fold toggle. A
+every active Flux/Mag × Diff/Sci × App/Abs × Obs/Der × Fold toggle — except
+that Diff/Sci and Fold change *what is fitted*, not just how it is drawn, so
+each of the four combinations is its own fit (a folded difference-flux fit for
+a variable star, a phase-space fit of the science curve, …), cached side by
+side so switching back is instant. A
 per-detection **AVRO metadata viewer** (`/htmx/avro`, ZTF), a **moving-object
 detector** (LSST cone-search ±10′ / ±2 hr around the object, plotted in Aladin
 to flag contemporaneous trails), **drag-to-resize panels** (persisted, per

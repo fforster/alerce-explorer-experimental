@@ -832,7 +832,9 @@ async def lc_gp(
     cross-survey counterpart, fits one joint GP over (time, wavelength), and
     hands the per-band flux grid to `window.lcSetGp(canvasId, bundle)`. The fit
     follows the client's display mode: `science` selects science vs difference
-    flux, and `fold_period` (always science) fits the folded phase curve.
+    flux and `fold_period` fits the folded phase curve, and the two are
+    independent — a folded difference-flux fit is a valid (and, on a variable
+    star, the usual) overlay.
     `kernel` picks the time kernel — "matern32" (the default, and the overlay's
     historical shape) or "matern52" where the installed gpimg provides it.
     `dr` (with the `ra`/`dec`/`dr_radius` of the cone the toolbar's DR button
