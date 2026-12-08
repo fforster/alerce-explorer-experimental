@@ -120,13 +120,13 @@
   function buildColorModel(lcChart) {
     const gp = lcChart && lcChart.$lcGp;
     if (!gp || !gp.available || !Array.isArray(gp.grid) || !gp.grid.length) return null;
-    // A folded DIFFERENCE fit is split one-per-survey (each survey's
-    // difference flux is referenced to its own template), so the grid can
-    // hold two entries for the same band. Colours are keyed by band name and
-    // the covariances shipped are one survey's, so take that survey's
-    // entries: one internally consistent fit beats an ambiguous merge, where
-    // `byName` would silently keep whichever entry came last.
-    const only = gp.split ? (gp.cov_survey || "") : null;
+    // A folded DIFFERENCE fit hands back one copy of each band's curve per
+    // survey, each on that survey's own reference level, so the grid can hold
+    // two entries for the same band. Colours are keyed by band name, where
+    // `byName` would silently keep whichever entry came last, so take one
+    // survey's copies. The covariances are the joint fit's and a level shift
+    // does not change them, so any single survey is internally consistent.
+    const only = gp.per_survey_grid ? (gp.cov_survey || "") : null;
     const bandsAll = gp.grid
       .filter((g) => g && isFinite(g.lambda_eff) && Array.isArray(g.mjd) && g.mjd.length)
       .filter((g) => only === null || g.survey === only)

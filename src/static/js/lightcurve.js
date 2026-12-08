@@ -943,21 +943,22 @@
     // Group all GP curves under the primary survey's overlay header (a pooled
     // band has no single survey), matching how SPM/FLEET/TDE present.
     //
-    // A SPLIT bundle is the exception: a folded difference fit is run once per
-    // survey, because each survey's difference flux is referenced to its own
-    // template (see lightcurve.py::_fit_per_survey). Those curves each belong
-    // to one telescope, so they are stamped with it — which puts each under
-    // its own legend header, keeps the (survey, kind, label) visibility memory
+    // A PER-SURVEY grid is the exception: a folded difference fit aligns each
+    // survey's reference level, fits the pool once, and hands back one copy
+    // of each band's curve per survey, each on its own level (see
+    // lightcurve.py::_fit_cross_survey_aligned). Those copies each belong to
+    // one telescope, so they are stamped with it — which puts each under its
+    // own legend header, keeps the (survey, kind, label) visibility memory
     // from colliding on two "GP g" rows, and gives each curve the offset of
     // the points it actually sits on.
     const survey = chart.$lcSurvey || "";
-    const split = !!gp.split;
+    const perSurvey = !!gp.per_survey_grid;
     const traces = [];
     for (const g of gp.grid) {
       const band = g.band || "";
-      const traceSurvey = split ? (g.survey || survey) : survey;
+      const traceSurvey = perSurvey ? (g.survey || survey) : survey;
       const extMag = (extByBand || {})[band] || 0;
-      const offsetMag = offsetFor(band, split ? g.survey : undefined);
+      const offsetMag = offsetFor(band, perSurvey ? g.survey : undefined);
       const color = BAND_COLORS[band] || BAND_COLORS.unknown;
       const mean = gpCycles(
         gpProjectFlux(g.flux_mean, g.mjd, axisMode, distMod, extMag, offsetMag), folded);
@@ -1105,30 +1106,16 @@
       // global scale in diff mode (all bands zero-anchored and divided by one
       // scale — see services/gp.py).
       const ltDays = gpLengthScaleDays(gp);
-      // A split bundle holds one fit per survey, so there is no single ℓ_t to
-      // print. List them — they are the number that says whether a curve is
-      // tracking the data or thrashing, and the whole reason the fit is split.
-      const bySurvey = gp.split && gp.hyperparams_by_survey;
-      const lt = bySurvey
-        ? `ℓ<sub>t</sub>=` + Object.entries(bySurvey).map(([name, h]) =>
-            `<b>${fmt(gpLengthScaleDays({ ...gp, hyperparams: h }), 3)}</b> ${
-              surveyLabel(name) || name}`).join("&nbsp;/&nbsp;") + " d"
-        : gp.folded
+      const lt = gp.folded
         ? `<span title="${fmt(hp.l_t_days, 3)} cycles of the ${
              fmt(gp.period, 6)} d fold period">ℓ<sub>t</sub>=<b>${
              fmt(ltDays, 3)}</b> d</span>`
         : `ℓ<sub>t</sub>=<b>${fmt(ltDays, 3)}</b> d`;
-      // The remaining three come from ONE of the fits — the same one the
-      // colour panel is reading. Tag the group, not just its first member,
-      // or the σ_f and jitter read as the whole bundle's.
-      const ofWhich = bySurvey
-        ? ` <span style="color:#888">(${surveyLabel(gp.cov_survey) || gp.cov_survey})</span>`
-        : "";
       const parts = [
         lt,
         `ℓ<sub>λ</sub>=<b>${fmt(hp.l_lambda_lnlam, 3)}</b> ln&thinsp;λ`,
         `σ<sub>f</sub>=<b>${fmt(hp.sigma_f, 2)}</b>`,
-        `jitter=<b>${fmt(hp.jitter, 2)}</b>${ofWhich}`,
+        `jitter=<b>${fmt(hp.jitter, 2)}</b>`,
       ];
       const flux = gp.science ? "sci flux" : "diff flux";
       // Name the kernel: the two GP entries produce visibly different curves
@@ -1139,11 +1126,11 @@
       // out the DR share, since it can dwarf the alert photometry and is the
       // reason the curve may follow the archive rather than the alerts.
       const drTag = gp.dr && gp.n_dr ? ` · incl. ${gp.n_dr} DR` : "";
-      // Name the split: two curves per shared band is otherwise a puzzle.
-      const splitTag = bySurvey
-        ? ` · fitted per survey (${Object.entries(gp.n_points_by_survey || {})
-             .map(([n, k]) => `${surveyLabel(n) || n} ${k}`).join(", ")} pts)`
-        : "";
+      // Name the alignment: two curves of the same shape per shared band,
+      // sitting at different heights, is otherwise a puzzle — and the shift
+      // applied is a number worth seeing, since it IS the difference between
+      // the two surveys' reference images.
+      const splitTag = gp.aligned ? ` · ${describeAlignment(gp)}` : "";
       const tag = gp.folded
         ? `${kern} · folded P=${fmt(gp.period, 6)} d · ${flux} · ${gp.n_points} pts${drTag}${splitTag}`
         : `${kern} · ${flux} · ${gp.n_points} pts${drTag}, ${gp.n_bands} bands`;
@@ -3219,6 +3206,33 @@
     const b = bundle || {};
     return gpVariantKey(
       b.kernel || GP_DEFAULT_KERNEL, !!b.science, b.folded ? b.period : 0, !!b.dr);
+  }
+
+  // "aligned across LSST/ZTF (g −33 nJy, r +1.2e5…)" — what was subtracted
+  // from each survey's difference flux before the joint fit, which is an
+  // estimate of how far apart the two surveys' reference images are. Only
+  // the non-zero shifts are listed: the band's best-sampled survey is the
+  // frame everything else moved onto, so its own shift is 0 by construction.
+  function describeAlignment(gp) {
+    const by = gp.align_by_survey || {};
+    // nJy spans a few to 10^9, so 3 significant figures with an exponent
+    // past 10^4 â a fixed decimal count would print either noise or a
+    // nine-digit number into a one-line strip.
+    const njy = (v) => {
+      const a = Math.abs(v);
+      return a >= 1e4 ? a.toExponential(2).replace("e+", "e")
+                      : String(Number(a.toPrecision(3)));
+    };
+    const shifts = [];
+    for (const band of Object.keys(by)) {
+      for (const [name, v] of Object.entries(by[band] || {})) {
+        if (v) shifts.push(`${band} ${surveyLabel(name) || name} ${
+          v > 0 ? "+" : "−"}${njy(v)}`);
+      }
+    }
+    const label = `reference-aligned across ${(gp.surveys || [])
+      .map((n) => surveyLabel(n) || n).join("/")}`;
+    return shifts.length ? `${label} (${shifts.join(", ")} nJy)` : label;
   }
 
   // The GP's time length scale in DAYS, whatever space the fit ran in.

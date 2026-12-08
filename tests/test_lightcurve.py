@@ -907,34 +907,44 @@ def test_a_folded_science_fit_still_standardizes_per_band(monkeypatch):
     assert calls[0]["series"][0]["flux"][0] == 9000.0
 
 
-# --- the folded difference fit is run once PER SURVEY -----------------------
+# --- the folded difference fit aligns the surveys, then fits them jointly ---
 #
 # Difference flux is measured against each survey's own template, so for a
 # persistent object the two surveys' `g` sit at different zero points.
 # Measured on ZTF17aaansag: ZTF g median -124,502 nJy vs LSST g -557,900, i.e.
-# 433,000 apart. Pooled and then FOLDED, that is two populations at every
+# 433,000 apart. Pooled raw and then FOLDED, that is two populations at every
 # phase, and the fit escapes by collapsing l_t to its floor (0.0200 cycles,
-# jitter 0.330) where ZTF alone gives 0.1790 and 0.061. Split per survey, the
-# same object fits 0.179 (ZTF) and 0.300 (LSST) with jitters 0.061 and 0.142.
+# jitter 0.330). Fitting each survey separately also cures that, but throws
+# away the joint fit the sparse bands depend on (ZTF i has ~50 points against
+# LSST i's ~570), so the levels are aligned away and ONE fit runs over the
+# pool.
+
+#: The reference difference between the two surveys' templates, in nJy.
+_REF_GAP = 433_000.0
 
 
-def _two_survey_env(monkeypatch):
-    """Primary ZTF + a cross-survey LSST counterpart, each with a g band."""
+def _two_survey_env(monkeypatch, *, ztf_extra_bands=(), lsst_extra_bands=()):
+    """Primary ZTF + a cross-survey LSST counterpart of the same star, whose
+    difference flux sits _REF_GAP lower because its template is brighter."""
     import src.services.lightcurve as lc_mod
 
-    def bundle(survey, flux):
+    def bundle(survey, base, extra):
+        def pts(level):
+            # A little variability so the median is a real statistic, and an
+            # odd count so it lands on a sample rather than between two.
+            return [{"mjd": 100.0 + i, "flux": level + (i % 5) * 10.0,
+                     "e_flux": 40.0, "sci_flux": 9000.0, "e_sci_flux": 50.0}
+                    for i in range(9)]
+        names = ["g", *extra]
         return {"survey": survey, "oid": "X",
-                "bands": [{"name": "g", "points": [
-                    {"mjd": 100.0 + i, "flux": flux, "e_flux": 40.0,
-                     "sci_flux": 9000.0, "e_sci_flux": 50.0} for i in range(8)]}],
+                "bands": [{"name": n, "points": pts(base)} for n in names],
                 "forced_phot_bands": []}
 
     async def fake_fp(*, survey, oid):
-        return bundle("ztf", 500.0)
+        return bundle("ztf", 500.0, ztf_extra_bands)
 
     async def fake_x(*, survey, oid):
-        # The same star, 433,000 nJy away because its template differs.
-        return bundle("lsst", 500.0 - 433_000.0)
+        return bundle("lsst", 500.0 - _REF_GAP, lsst_extra_bands)
 
     monkeypatch.setattr(lc_mod, "get_lc_fp_bundle", fake_fp)
     monkeypatch.setattr(lc_mod, "get_lc_xsurvey_bundle", fake_x)
@@ -942,89 +952,107 @@ def _two_survey_env(monkeypatch):
     calls: list[dict] = []
 
     def fake_fit(series, **kw):
-        calls.append({"bands": [(g.get("surveys"), g["band"]) for g in series], **kw})
+        calls.append({"series": series, **kw})
         return {"available": True, "kernel": kw.get("kernel"),
                 "grid": [{"survey": "", "surveys": g.get("surveys"), "band": g["band"],
                           "lambda_eff": 4800.0, "mjd": [0.0, 1.0],
-                          "flux_mean": [1.0, 2.0], "flux_std": [0.1, 0.1]}
+                          "flux_mean": [1000.0, 2000.0], "flux_std": [10.0, 10.0]}
                          for g in series],
                 "cov_offdiag": {"g|r": [0.5]},
                 "hyperparams": {"l_t_days": 0.2, "sigma_f": 1.0, "jitter": 0.1},
-                "n_points": 8 * len(series), "n_bands": len(series),
-                "folded": bool(kw.get("fold_period")), "period": kw.get("fold_period")}
+                "n_points": sum(len(g["mjd"]) for g in series),
+                "n_bands": len(series), "folded": bool(kw.get("fold_period")),
+                "period": kw.get("fold_period")}
 
     monkeypatch.setattr(lc_mod.gp_service, "fit_multiband_gp", fake_fit)
     return calls
 
 
-def test_a_folded_difference_fit_is_run_once_per_survey(monkeypatch):
+def test_a_folded_difference_fit_aligns_the_surveys_then_fits_once(monkeypatch):
     import src.services.lightcurve as lc_mod
 
     calls = _two_survey_env(monkeypatch)
     out = asyncio.run(lc_mod.get_lc_gp_bundle(
         survey="ztf", oid="X", fold_period=0.7289, science=False,
     ))
-    assert out["split"] is True
-    assert out["surveys"] == ["ztf", "lsst"]
-    # Two fits, each handed ONE survey's photometry — never the pool.
-    assert len(calls) == 2
-    assert [c["bands"] for c in calls] == [[(["ztf"], "g")], [(["lsst"], "g")]]
-    # Every grid entry names the survey whose template it is referenced to,
-    # so the client can draw it with that survey's points and offset.
+    # ONE fit, over the pool — the joint fit is the point of this GP, and the
+    # sparse bands are exactly the ones that need it.
+    assert len(calls) == 1
+    pooled = calls[0]["series"]
+    assert [g["band"] for g in pooled] == ["g"]
+    assert pooled[0]["surveys"] == ["lsst", "ztf"]
+    assert len(pooled[0]["flux"]) == 18          # both surveys' points
+    # ...and the step between them is gone: aligned, the pooled band has one
+    # population, not two _REF_GAP apart.
+    assert max(pooled[0]["flux"]) - min(pooled[0]["flux"]) < 100.0
+
+
+def test_the_alignment_moves_everything_onto_the_best_sampled_survey(monkeypatch):
+    """Its phase coverage is what makes its median a trustworthy level, and
+    leaving it unmoved keeps the pooled band on the scale most of its points
+    are already on — which is what the zero-anchored standardization reads."""
+    import src.services.lightcurve as lc_mod
+
+    _two_survey_env(monkeypatch)
+    out = asyncio.run(lc_mod.get_lc_gp_bundle(
+        survey="ztf", oid="X", fold_period=0.7289, science=False,
+    ))
+    # Equal counts here, so `max` keeps the first seen — either way the
+    # reference survey is shifted by 0 and the other by the template gap.
+    shifts = out["align_by_survey"]["g"]
+    assert sorted(shifts.values()) == [-_REF_GAP, 0.0] or \
+           sorted(shifts.values()) == [0.0, _REF_GAP]
+    assert 0.0 in shifts.values()
+
+
+def test_each_survey_gets_the_curve_back_on_its_own_level(monkeypatch):
+    """One fit, but one copy of the curve per survey — otherwise the single
+    aligned curve would sit on one survey's points and float above or below
+    the other's by the whole template gap."""
+    import src.services.lightcurve as lc_mod
+
+    _two_survey_env(monkeypatch)
+    out = asyncio.run(lc_mod.get_lc_gp_bundle(
+        survey="ztf", oid="X", fold_period=0.7289, science=False,
+    ))
+    assert out["per_survey_grid"] is True
+    assert out["aligned"] is True
     assert [(g["survey"], g["band"]) for g in out["grid"]] == [("ztf", "g"), ("lsst", "g")]
-    assert [g["surveys"] for g in out["grid"]] == [["ztf"], ["lsst"]]
-    # One set of hyperparameters per survey, and the totals add up.
-    assert set(out["hyperparams_by_survey"]) == {"ztf", "lsst"}
-    assert out["n_points_by_survey"] == {"ztf": 8, "lsst": 8}
-    assert out["n_points"] == 16
+    ztf, lsst = out["grid"]
+    # Same shape, different level — exactly the alignment, added back.
+    assert ztf["flux_mean"] != lsst["flux_mean"]
+    assert [a - b for a, b in zip(ztf["flux_mean"], lsst["flux_mean"])] == \
+           [ztf["align_offset"] - lsst["align_offset"]] * 2
+    # A shift does not change the posterior spread.
+    assert ztf["flux_std"] == lsst["flux_std"]
 
 
-def test_the_split_ships_one_surveys_covariances_not_a_merged_set(monkeypatch):
-    """The colour panel keys its bands by NAME, so a merged grid would let it
-    pair a ZTF g with an LSST r. It gets ONE fit instead — and with both
-    surveys contributing the same single band here, the primary breaks the
-    tie."""
+def test_a_transient_is_left_alone_by_the_alignment(monkeypatch):
+    """The correction has to be the thing that is wrong — a reference level —
+    not the physical zero a transient's difference flux is anchored on. With
+    an empty reference both surveys measure the same quantity, their medians
+    agree, and the shifts come out at zero."""
     import src.services.lightcurve as lc_mod
 
     _two_survey_env(monkeypatch)
+    import src.services.lightcurve as m
+
+    async def same_level(*, survey, oid):
+        b = await m.get_lc_fp_bundle(survey=survey, oid=oid)
+        return {**b, "survey": "lsst"}
+
+    monkeypatch.setattr(lc_mod, "get_lc_xsurvey_bundle", same_level)
     out = asyncio.run(lc_mod.get_lc_gp_bundle(
         survey="ztf", oid="X", fold_period=0.7289, science=False,
     ))
-    assert out["cov_survey"] == "ztf"
-    assert set(out["cov_offdiag"]) == {"g|r"}
+    assert set(out["align_by_survey"]["g"].values()) == {0.0}
 
 
-def test_the_reference_survey_is_the_one_with_the_most_bands(monkeypatch):
-    """The colour panel's entire output is colours BETWEEN bands, so handing
-    it the primary survey when the other has more of them is a straight loss:
-    under a ZTF primary that is gri (two colours) against LSST's ugrizy
-    (five). Most bands wins; the primary only breaks a tie."""
-    import src.services.lightcurve as lc_mod
-
-    _two_survey_env(monkeypatch)
-    # Give the cross-survey counterpart a second band.
-    prev = lc_mod.get_lc_xsurvey_bundle
-
-    async def richer(*, survey, oid):
-        b = await prev(survey=survey, oid=oid)
-        b["bands"] = b["bands"] + [{"name": "r", "points": b["bands"][0]["points"]}]
-        return b
-
-    monkeypatch.setattr(lc_mod, "get_lc_xsurvey_bundle", richer)
-    out = asyncio.run(lc_mod.get_lc_gp_bundle(
-        survey="ztf", oid="X", fold_period=0.7289, science=False,
-    ))
-    assert out["cov_survey"] == "lsst"          # not the ZTF primary
-    # ...and the strip's single-valued hyperparameters describe that same fit,
-    # so the two readings of the panel cannot disagree about which they mean.
-    assert out["hyperparams"] == out["hyperparams_by_survey"]["lsst"]
-
-
-def test_only_the_folded_difference_fit_splits(monkeypatch):
+def test_only_the_folded_difference_fit_aligns(monkeypatch):
     """Unfolded, the surveys largely occupy different stretches of the time
     axis, so a reference step reads as a slow trend the kernel absorbs rather
     than as a contradiction at one coordinate; in science flux there is no
-    reference at all. Both keep the cross-survey pooling."""
+    reference at all. Both keep the plain pooled fit."""
     import src.services.lightcurve as lc_mod
 
     for kw in (dict(fold_period=0.7289, science=True),   # folded, science
@@ -1032,14 +1060,18 @@ def test_only_the_folded_difference_fit_splits(monkeypatch):
                dict(science=True)):                      # unfolded, science
         calls = _two_survey_env(monkeypatch)
         out = asyncio.run(lc_mod.get_lc_gp_bundle(survey="ztf", oid="X", **kw))
-        assert out["split"] is False, kw
-        assert len(calls) == 1, kw                       # one pooled fit
+        assert out["per_survey_grid"] is False, kw
+        assert out.get("aligned") is not True, kw
+        assert len(calls) == 1, kw
+        # The raw pool, with the template step still in it where it is
+        # harmless — and no per-survey copies of the curve.
         assert out["grid"][0]["surveys"] == ["lsst", "ztf"]
+        assert len(out["grid"]) == 1, kw
 
 
-def test_a_single_survey_folded_difference_fit_does_not_split(monkeypatch):
-    """Nothing to split, and `split: False` keeps the client on the simple
-    path (one curve per band, stamped with the primary survey)."""
+def test_a_single_survey_folded_difference_fit_is_unchanged(monkeypatch):
+    """Nothing to align, and `per_survey_grid: False` keeps the client on the
+    simple path (one curve per band, stamped with the primary survey)."""
     import src.services.lightcurve as lc_mod
 
     _gp_bundle_env(monkeypatch)        # no cross-survey counterpart
@@ -1047,28 +1079,24 @@ def test_a_single_survey_folded_difference_fit_does_not_split(monkeypatch):
     out = asyncio.run(lc_mod.get_lc_gp_bundle(
         survey="ztf", oid="ZTF1", fold_period=0.7289, science=False,
     ))
-    assert out["split"] is False
+    assert out["per_survey_grid"] is False
     assert len(calls) == 1
 
 
-def test_a_survey_with_too_little_photometry_does_not_sink_the_other(monkeypatch):
+def test_the_colour_panel_is_pointed_at_the_survey_with_the_most_bands(monkeypatch):
+    """It keys bands by NAME and would silently keep whichever duplicate came
+    last. The covariances are the joint fit's and a level shift does not
+    change them, so any single survey is consistent — pick the one that
+    yields the most colours, since colours BETWEEN bands are its whole
+    output: gri is two, ugrizy is five."""
     import src.services.lightcurve as lc_mod
 
-    _two_survey_env(monkeypatch)
-    real = lc_mod.gp_service.fit_multiband_gp
-
-    def fit_or_fail(series, **kw):
-        if series and series[0].get("surveys") == ["lsst"]:
-            return {"available": False, "grid": [], "message": "Too few detections."}
-        return real(series, **kw)
-
-    monkeypatch.setattr(lc_mod.gp_service, "fit_multiband_gp", fit_or_fail)
+    _two_survey_env(monkeypatch, lsst_extra_bands=("r", "i"))
     out = asyncio.run(lc_mod.get_lc_gp_bundle(
         survey="ztf", oid="X", fold_period=0.7289, science=False,
     ))
-    assert out["available"] is True
-    assert out["surveys"] == ["ztf"]
-    assert [g["survey"] for g in out["grid"]] == ["ztf"]
+    assert out["cov_survey"] == "lsst"       # not the ZTF primary
+    assert sorted(out["surveys"]) == ["lsst", "ztf"]
 
 
 def test_gp_bundle_clamps_a_hand_edited_dr_radius(monkeypatch):
