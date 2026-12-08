@@ -169,10 +169,23 @@
               separation on either axis. Errors are untouched: sliding a band
               up the axis cannot change how well its flux was measured.
 
-          Per-(survey, band) — same band on different surveys can have
-          different centering values. Detection points feed the centering;
-          FP and overlays inherit the same Δ_b. Periodogram and CSV stay
-          on raw values.
+          What Δ_b is keyed by follows the SOURCE, because that is what
+          decides whether two surveys' photometry is the same quantity:
+            • Science flux is absolute, so LSST g and ZTF g share one Δ_b
+              and any residual difference between them is real photometry.
+            • Difference flux is measured against each survey's OWN
+              template, so the two g's are the same band of two different
+              quantities with two different zero points. Each (survey, band)
+              is therefore centred on its own statistic — which is what
+              brings the two curves together, since a shared Δ_b would move
+              both by the same amount and leave the reference difference
+              exactly where it was. The band letter still sets the rank, so
+              both surveys' g keep one stack slot.
+
+          Detection points feed the centering; FP and overlays inherit the
+          same Δ_b (overlays take the primary survey's, since a GP band is
+          pooled across surveys and parametric fits come from the primary
+          survey's features). Periodogram and CSV stay on raw values.
         #}
         <button
           type="button"

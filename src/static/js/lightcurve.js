@@ -516,6 +516,29 @@
     return axisMode !== "mag" && sourceMode === "diff";
   }
 
+  // What the Offset's Δ is keyed by — and the reason it is not always the
+  // band letter.
+  //
+  // SCIENCE flux is an absolute measurement of the source: LSST g and ZTF g
+  // are the same physical quantity, so they share one Δ and any residual
+  // difference between them is real photometry the user should still see.
+  //
+  // DIFFERENCE flux is measured against each survey's OWN template, so the
+  // two surveys' g are the same band of two different quantities, offset by
+  // whatever their references differ by. One shared Δ cannot align them: it
+  // moves both by the same amount and leaves the reference difference in
+  // place, and the pooled centring statistic it was computed from was a
+  // mixture of two zero points to begin with. Centring each (survey, band)
+  // on its own statistic subtracts each reference separately — which is what
+  // actually lands the two surveys' g on top of each other.
+  //
+  // Keyed on the SOURCE, not the axis: the reference is a property of the
+  // photometry, so Diff × Mag needs this as much as Diff × Flux. The band
+  // letter still drives the rank, so both surveys' g share a stack slot.
+  function offsetKeyFor(survey, band, sourceMode) {
+    return sourceMode === "diff" ? `${survey || ""}:${band}` : band;
+  }
+
   function projectPoint(p, axisMode, sourceMode, distMod, extMag, offsetMag) {
     // Mag mode deliberately keeps |difference flux|. A negative difference has
     // no AB magnitude at all, and ZTF's own `magpsf` IS the magnitude of the
@@ -1071,7 +1094,15 @@
     // the band has no entry.
     const survey = chart.$lcSurvey || "";
     const sourceMode = chart.$lcSource;
-    const offsetFor = (band) => (offsetMap && offsetMap.get(band)) || 0;
+    // Overlays take the PRIMARY survey's Δ. The parametric fits are derived
+    // from the primary survey's features, and a GP band is pooled across
+    // surveys (trap #14) and already drawn under the primary survey's legend
+    // header — so in difference mode, where the two surveys' g no longer sit
+    // at the same height, a pooled curve sits with the primary one. A caller
+    // with a genuinely per-survey trace passes its own survey.
+    const offsetFor = (band, bandSurvey) =>
+      (offsetMap && offsetMap.get(
+        offsetKeyFor(bandSurvey === undefined ? survey : bandSurvey, band, sourceMode))) || 0;
     let traces = [];
     if (key === "spm") traces = computeSPMTraces(fits, bands, axisMode, sourceMode, distMod, extByBand, foldPeriod, offsetFor);
     else if (key === "fleet") traces = computeFleetTraces(fits, bands, fpBands, axisMode, sourceMode, distMod, extByBand, foldPeriod, offsetFor);
@@ -1199,8 +1230,11 @@
 
   function buildDatasets(bands, fpBands, drBands, axisMode, sourceMode, distMod, extByBand, drAlpha, foldPeriod, survey, offsetMap, hideFlagged) {
     const extFor = (name) => (extByBand || {})[name] || 0;
+    // Every dataset this call builds belongs to `survey`, including the DR
+    // bands (archival science photometry, so they pool by band letter like
+    // any other science flux).
     const offsetFor = (name) =>
-      (offsetMap && offsetMap.get(name)) || 0;
+      (offsetMap && offsetMap.get(offsetKeyFor(survey, name, sourceMode))) || 0;
     const project = (band) => {
       const dMag = offsetFor(band.name);
       let rows = band.points
@@ -1417,28 +1451,32 @@
     // function; only the per-band sample and the unit of `step` differ.
     const additive = offsetIsAdditive(axisMode, sourceMode);
     const out = new Map();
-    // Pool magnitudes by band letter across both surveys and across det + FP
-    // so a g band gets one Δ regardless of where the photometry came from.
-    const pool = new Map();  // band → number[]
-    const addBands = (bands) => {
+    // Pool across det + FP — and, in science mode, across surveys too, so a
+    // g band gets one Δ wherever its photometry came from. In difference
+    // mode each (survey, band) is pooled on its own: see offsetKeyFor.
+    const primary = chart.$lcSurvey || "";
+    const pool = new Map();    // key → number[]
+    const bandOf = new Map();  // key → band letter (the rank is per BAND)
+    const addBands = (bands, survey) => {
       for (const b of bands || []) {
         const ext = (extByBand || {})[b.name] || 0;
         const mags = additive
           ? fluxesOfBand(b, ext, distMod)
           : magsOfBand(b, sourceMode, ext);
         if (!mags.length) continue;
-        if (!pool.has(b.name)) pool.set(b.name, []);
-        const arr = pool.get(b.name);
+        const key = offsetKeyFor(survey, b.name, sourceMode);
+        if (!pool.has(key)) { pool.set(key, []); bandOf.set(key, b.name); }
+        const arr = pool.get(key);
         for (const m of mags) arr.push(m);
       }
     };
     if (chart.$lcRaw) {
-      addBands(chart.$lcRaw.bands);
-      addBands(chart.$lcRaw.fpBands);
+      addBands(chart.$lcRaw.bands, primary);
+      addBands(chart.$lcRaw.fpBands, primary);
     }
     if (chart.$lcXRaw) {
-      addBands(chart.$lcXRaw.bands);
-      addBands(chart.$lcXRaw.fpBands);
+      addBands(chart.$lcXRaw.bands, chart.$lcXRaw.survey);
+      addBands(chart.$lcXRaw.fpBands, chart.$lcXRaw.survey);
     }
     if (!pool.size) return out;
     // Pass 1: raw per-band shift = −C_b − step × rank_b. The rank term is
@@ -1453,10 +1491,13 @@
     // separation per rank") on either axis and survives a Flux↔Mag toggle.
     const unit = additive ? robustFluxScale(pool) : 1;
     const raws = [];
-    for (const [band, mags] of pool) {
+    for (const [key, mags] of pool) {
+      const band = bandOf.get(key);
       const C = statOf(mags, center);
+      // The rank is the BAND's, so two surveys' g share one stack slot and
+      // are brought together by their own centring rather than held apart.
       const rank = BAND_RANK[band] != null ? BAND_RANK[band] : 0;
-      raws.push({ band, raw: -C - step * rank * unit });
+      raws.push({ key, raw: -C - step * rank * unit });
     }
     // Pass 2: subtract the mean across all bands. A constant added to every
     // Δ_b just translates the whole chart vertically without separating the
@@ -1465,13 +1506,13 @@
     let sum = 0;
     for (const r of raws) sum += r.raw;
     const meanRaw = sum / raws.length;
-    for (const { band, raw } of raws) {
+    for (const { key, raw } of raws) {
       // Round the *displayed* total so the legend value is exactly what got
       // applied to the points: 0.1 mag, or 3 significant figures of flux
       // (a fixed number of decimals is meaningless when the axis can run
       // from a few nJy to 10^9).
       const d = raw - meanRaw;
-      out.set(band, additive ? Number(d.toPrecision(3)) : Math.round(d * 10) / 10);
+      out.set(key, additive ? Number(d.toPrecision(3)) : Math.round(d * 10) / 10);
     }
     return out;
   }
@@ -2009,7 +2050,11 @@
                 const offOn = ch.$lcOffset === "on";
                 const offsetSuffix = (ds) => {
                   if (!offOn || !offsetMap) return "";
-                  const d = offsetMap.get(ds.$band || "");
+                  // Each row knows its own survey, which in difference mode
+                  // is half the key — so "LSST g + …" and "ZTF g + …" can
+                  // honestly show the two different shifts they were given.
+                  const d = offsetMap.get(
+                    offsetKeyFor(ds.$survey, ds.$band || "", ch.$lcSource));
                   if (d == null || d === 0) return "";
                   return ` ${d > 0 ? "+" : "−"} ${formatOffsetDelta(d, ch.$lcOffsetUnit)}`;
                 };
@@ -3555,6 +3600,7 @@
     isFlagged, countFlaggedRows,
     // Per-band Offset: which arithmetic the current axis uses, the Δ map
     // itself, and the legend's formatting of it.
-    offsetIsAdditive, computeOffsetMap, robustFluxScale, formatOffsetDelta,
+    offsetIsAdditive, offsetKeyFor, computeOffsetMap, robustFluxScale,
+    formatOffsetDelta,
   };
 })();

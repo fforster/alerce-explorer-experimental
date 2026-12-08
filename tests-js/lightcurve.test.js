@@ -160,8 +160,10 @@ describe("computeOffsetMap — the per-band Δ", () => {
   });
   const chart = (bands, extra = {}) => ({
     $lcOffset: "on", $lcOffsetCenter: "median", $lcOffsetStep: 0.5,
-    $lcRaw: { bands, fpBands: [] }, ...extra,
+    $lcSurvey: "lsst", $lcRaw: { bands, fpBands: [] }, ...extra,
   });
+  // In difference mode the key is "<survey>:<band>" — see offsetKeyFor.
+  const L = (b) => `lsst:${b}`;
 
   test("off → an empty map, so every Δ degenerates to 0", () => {
     const c = chart([band("g", [1, 2, 3])], { $lcOffset: "off" });
@@ -176,16 +178,16 @@ describe("computeOffsetMap — the per-band Δ", () => {
     const m = T.computeOffsetMap(c, "flux", "diff", {}, null);
     // g is rank 1, r is rank 2 — one step apart, and a step is 0.5 of the
     // robust spread (here 200 nJy), so 50 nJy either side of zero.
-    expect(m.get("g") - m.get("r")).toBeCloseTo(100, 6);
-    expect(m.get("g")).toBeCloseTo(50, 6);
-    expect(m.get("r")).toBeCloseTo(-50, 6);
+    expect(m.get(L("g")) - m.get(L("r"))).toBeCloseTo(100, 6);
+    expect(m.get(L("g"))).toBeCloseTo(50, 6);
+    expect(m.get(L("r"))).toBeCloseTo(-50, 6);
   });
 
   test("the same chart in Mag mode still gets magnitudes", () => {
     const c = chart([band("g", [100, 200, 300]), band("r", [100, 200, 300])]);
     const m = T.computeOffsetMap(c, "mag", "diff", {}, null);
     // One 0.5-mag step between adjacent ranks, centred on zero.
-    expect(m.get("g") - m.get("r")).toBeCloseTo(0.5, 6);
+    expect(m.get(L("g")) - m.get(L("r"))).toBeCloseTo(0.5, 6);
   });
 
   test("the flux Δ scales with the data, so it works on any object", () => {
@@ -193,7 +195,7 @@ describe("computeOffsetMap — the per-band Δ", () => {
     const big = chart([band("g", [-1e6, 0, 1e6]), band("r", [-1e6, 0, 1e6])]);
     const a = T.computeOffsetMap(small, "flux", "diff", {}, null);
     const b = T.computeOffsetMap(big, "flux", "diff", {}, null);
-    expect(b.get("g") / a.get("g")).toBeCloseTo(1e6, 3);
+    expect(b.get(L("g")) / a.get(L("g"))).toBeCloseTo(1e6, 3);
   });
 
   test("the separation unit clears the WIDEST band, not the typical one", () => {
@@ -207,6 +209,87 @@ describe("computeOffsetMap — the per-band Δ", () => {
     expect(T.robustFluxScale(new Map([["g", [500]]]))).toBeCloseTo(500, 6);
     expect(T.robustFluxScale(new Map([["g", [0, 0]]]))).toBe(1);
     expect(T.robustFluxScale(new Map())).toBe(1);
+  });
+});
+
+/* Difference flux is referenced to each survey's own template.
+ *
+ * So LSST g and ZTF g are the same BAND of two different quantities, sitting
+ * at two different zero points. Pooling them into one Δ cannot align them:
+ * it shifts both by the same amount and leaves the reference difference in
+ * place — and the pooled centring statistic was a mixture of the two zero
+ * points to begin with. Science flux is absolute and keeps one shared Δ.
+ */
+describe("computeOffsetMap — cross-survey bands in difference mode", () => {
+  const band = (name, fluxes) => ({
+    name, points: fluxes.map((f, i) => ({ mjd: i, flux: f, isdiffpos: 1, sci_flux: f })),
+  });
+  // Same band, same variability, two templates 500 nJy apart.
+  const crossChart = (extra = {}) => ({
+    $lcOffset: "on", $lcOffsetCenter: "median", $lcOffsetStep: 0,
+    $lcSurvey: "lsst",
+    $lcRaw: { bands: [band("g", [-100, 0, 100])], fpBands: [] },
+    $lcXRaw: { survey: "ztf", bands: [band("g", [400, 500, 600])], fpBands: [] },
+    ...extra,
+  });
+
+  test("each survey's band is centred on its OWN reference", () => {
+    const m = T.computeOffsetMap(crossChart(), "flux", "diff", {}, null);
+    expect(m.has("lsst:g")).toBe(true);
+    expect(m.has("ztf:g")).toBe(true);
+    // The two Δ differ by exactly the 500 nJy between the two templates,
+    // which is what brings the two curves together on the axis.
+    expect(m.get("lsst:g") - m.get("ztf:g")).toBeCloseTo(500, 6);
+  });
+
+  test("...so the two surveys' points land on top of each other", () => {
+    const m = T.computeOffsetMap(crossChart(), "flux", "diff", {}, null);
+    const y = (flux, survey) => T.projectPoint(
+      { mjd: 1, flux, isdiffpos: 1 }, "flux", "diff", null, 0, m.get(`${survey}:g`)).y;
+    // The median epoch of each survey, both now at the same height.
+    expect(y(0, "lsst")).toBeCloseTo(y(500, "ztf"), 6);
+  });
+
+  test("one shared Δ could not have done that", () => {
+    // The regression this locks: with a single band-keyed Δ the reference
+    // difference survives untouched, so the two curves stay 500 nJy apart
+    // however the offset is set.
+    const shared = 1234;
+    const y = (flux) => T.projectPoint(
+      { mjd: 1, flux, isdiffpos: 1 }, "flux", "diff", null, 0, shared).y;
+    expect(y(500) - y(0)).toBeCloseTo(500, 6);
+  });
+
+  test("the band letter still sets the rank, so g stays one slot", () => {
+    // Both surveys' g share a stack slot; only their centring differs.
+    const c = crossChart({ $lcOffsetStep: 0.5 });
+    c.$lcRaw.bands.push(band("r", [-100, 0, 100]));
+    const m = T.computeOffsetMap(c, "flux", "diff", {}, null);
+    const spread = T.robustFluxScale(new Map([
+      ["lsst:g", [-100, 0, 100]], ["ztf:g", [400, 500, 600]],
+      ["lsst:r", [-100, 0, 100]],
+    ]));
+    // g (rank 1) and r (rank 2) are one step apart...
+    expect(m.get("lsst:g") - m.get("lsst:r")).toBeCloseTo(0.5 * spread, 6);
+    // ...while the two g entries differ ONLY by their references.
+    expect(m.get("lsst:g") - m.get("ztf:g")).toBeCloseTo(500, 6);
+  });
+
+  test("science flux keeps one Δ per band across both surveys", () => {
+    // An absolute measurement: the two surveys' g are the same quantity, and
+    // a residual difference between them is real photometry, not a reference.
+    const m = T.computeOffsetMap(crossChart(), "flux", "sci", {}, null);
+    expect(m.has("g")).toBe(true);
+    expect(m.has("lsst:g")).toBe(false);
+  });
+
+  test("the key follows the SOURCE, not the axis", () => {
+    // The reference is a property of the photometry, so Diff × Mag splits
+    // by survey too even though its offset is still a magnitude.
+    expect(T.offsetKeyFor("ztf", "g", "diff")).toBe("ztf:g");
+    expect(T.offsetKeyFor("ztf", "g", "sci")).toBe("g");
+    // A dataset with no survey stamped still gets a stable, distinct key.
+    expect(T.offsetKeyFor(undefined, "g", "diff")).toBe(":g");
   });
 });
 
