@@ -653,6 +653,13 @@ async def detail(
             "classifier": classifier,
             "identifier": identifier,
             "include_legacy": include_legacy,  # LEGACY-DB
+            # Whether the server can run a period search at all. False off
+            # Linux x86-64, where fastperiod publishes no wheel — the panel
+            # then never calls /htmx/periodogram and computes its in-browser
+            # multi-harmonic GLS instead. Stamped into the markup rather than
+            # probed at runtime, so the fallback costs no round trip.
+            "pg_server": periodogram_service.available(),
+            "pg_engine": periodogram_service.engine_label(),
         },
     )
     resp.headers["HX-Push-Url"] = _share_url(
@@ -716,13 +723,6 @@ async def lightcurve(request: Request, oid: str, survey_id: str) -> HTMLResponse
             # gpimg that carries it, so the option is rendered only when the
             # server could actually honour it.
             "gp_kernels": gp_service.KERNELS,
-            # Whether the server can run a period search at all. False off
-            # Linux x86-64, where fastperiod has no wheel — the panel then
-            # never calls /htmx/periodogram and computes its in-browser
-            # multi-harmonic GLS instead. Stamped into the markup rather than
-            # probed at runtime so the fallback costs no round trip.
-            "pg_server": periodogram_service.available(),
-            "pg_engine": periodogram_service.engine_label(),
         },
     )
 

@@ -2394,3 +2394,21 @@ def test_periodogram_fragment_cannot_be_broken_out_of(client, monkeypatch):
     assert r.status_code == 200
     assert "alert(1)" not in r.text
     assert r.text.count("</script>") == 1
+
+
+def test_detail_stamps_the_period_search_capability_into_the_panel(client):
+    """The panel decides server-vs-fallback from markup, so the flags have to
+    reach the template that actually renders it. They were briefly added to
+    the lightcurve route's context instead, where nothing reads them, and the
+    panel silently used the in-browser engine on a server that had fastperiod.
+    """
+    from src.services import periodogram as pg
+
+    r = client.get("/htmx/detail?oid=ZTF21abc&survey_id=ztf")
+    assert r.status_code == 200
+    assert f'data-pg-server="{1 if pg.available() else 0}"' in r.text
+    assert f'data-pg-engine="{pg.engine_label()}"' in r.text
+    assert "/htmx/periodogram?oid=ZTF21abc&survey_id=ztf" in r.text
+    assert 'id="periodogram-result-slot-ZTF21abc"' in r.text
+    assert "data-pg-fp" in r.text
+    assert "data-pg-alt" in r.text
