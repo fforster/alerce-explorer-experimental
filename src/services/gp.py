@@ -349,6 +349,17 @@ def fit_multiband_gp(
         log.exception("GP fit failed")
         return _unavailable("Gaussian process fit failed to converge.", kernel)
 
+    hp = _hyperparams(res)
+    # The PRIOR standard deviation, in the band's own physical flux units:
+    # k(x, x) = A² on the diagonal (the wavelength factor is 1 at Δlnλ = 0),
+    # so it is sigma_f × the band's standardization scale. A posterior std
+    # near this value means "this coordinate is not constrained by data" —
+    # the only scale-free way to ask that question, and what the folded
+    # difference fit's survey alignment uses to decide where two surveys
+    # genuinely overlap (lightcurve.py::_shift_from_curves). Reported here
+    # rather than recomputed by the caller, so a change to `_standardize`
+    # cannot silently drift away from it.
+    sigma_f = float(hp.get("sigma_f") or 0.0)
     grid: list[dict[str, Any]] = []
     for g in groups:
         mean_b, scale_b = stats[g["band"]]
@@ -362,6 +373,7 @@ def fit_multiband_gp(
                 "mjd": x_out.tolist(),
                 "flux_mean": (np.asarray(mu) * scale_b + mean_b).astype(float).tolist(),
                 "flux_std": (np.clip(std, 0.0, None) * scale_b).astype(float).tolist(),
+                "flux_prior_std": float(sigma_f * scale_b),
             }
         )
 
@@ -384,7 +396,7 @@ def fit_multiband_gp(
         "grid": grid,
         "cov_offdiag": cov_offdiag,
         "kernel": kernel,
-        "hyperparams": _hyperparams(res),
+        "hyperparams": hp,
         "n_points": int(n_total),
         "n_bands": len(groups),
         "folded": folded,

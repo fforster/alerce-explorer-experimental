@@ -953,10 +953,23 @@ def _two_survey_env(monkeypatch, *, ztf_extra_bands=(), lsst_extra_bands=()):
 
     def fake_fit(series, **kw):
         calls.append({"series": series, **kw})
+        # The real folded fit grids on linspace(0, 1, 300) whatever it is
+        # given, and the alignment differences two such grids — so the stub
+        # has to answer on that grid too, flat at each band's own level.
+        phases = [i / 299.0 for i in range(300)]
+
+        def level(g):
+            f = sorted(g["flux"])
+            return float(f[len(f) // 2])
+
         return {"available": True, "kernel": kw.get("kernel"),
                 "grid": [{"survey": "", "surveys": g.get("surveys"), "band": g["band"],
-                          "lambda_eff": 4800.0, "mjd": [0.0, 1.0],
-                          "flux_mean": [1000.0, 2000.0], "flux_std": [10.0, 10.0]}
+                          "lambda_eff": 4800.0, "mjd": phases,
+                          "flux_mean": [level(g)] * 300,
+                          "flux_std": [10.0] * 300,
+                          # Well above flux_std, so every phase reads as
+                          # constrained by data (see gp.py::flux_prior_std).
+                          "flux_prior_std": 1_000.0}
                          for g in series],
                 "cov_offdiag": {"g|r": [0.5]},
                 "hyperparams": {"l_t_days": 0.2, "sigma_f": 1.0, "jitter": 0.1},
@@ -975,10 +988,14 @@ def test_a_folded_difference_fit_aligns_the_surveys_then_fits_once(monkeypatch):
     out = asyncio.run(lc_mod.get_lc_gp_bundle(
         survey="ztf", oid="X", fold_period=0.7289, science=False,
     ))
-    # ONE fit, over the pool — the joint fit is the point of this GP, and the
-    # sparse bands are exactly the ones that need it.
-    assert len(calls) == 1
-    pooled = calls[0]["series"]
+    # ONE fit over the pool — the joint fit is the point of this GP, and the
+    # sparse bands are exactly the ones that need it. The others are the
+    # single-band fits the ALIGNMENT measures the reference step from, one per
+    # (survey, band): they inform the shift and nothing else.
+    pooled_calls = [c for c in calls if len(c["series"][0].get("surveys") or []) > 1]
+    assert len(pooled_calls) == 1
+    assert len(calls) == 3                      # 2 measurement + 1 joint
+    pooled = pooled_calls[0]["series"]
     assert [g["band"] for g in pooled] == ["g"]
     assert pooled[0]["surveys"] == ["lsst", "ztf"]
     assert len(pooled[0]["flux"]) == 18          # both surveys' points
@@ -999,6 +1016,8 @@ def test_the_aligned_band_is_kept_in_the_primary_surveys_frame(monkeypatch):
     ))
     assert out["align_by_survey"]["g"] == {"ztf": 0.0, "lsst": -_REF_GAP}
     assert out["grid"][0]["align_survey"] == "ztf"
+    # And it came from the curves, not the fallback.
+    assert out["align_method"]["g"] == {"ztf": "ref", "lsst": "gp"}
 
 
 def test_a_band_the_primary_lacks_is_framed_in_its_own_survey(monkeypatch):
@@ -1348,3 +1367,113 @@ def test_gp_input_leaves_lsst_signed_flux_alone():
     got = [f for _, _, _, f, _ in
            _iter_band_points(bundle, "lsst", "bands", "flux", "e_flux")]
     assert got == [-500.0]
+
+
+# --------------------------------------------------------------------------
+# The reference-step estimator itself, against the real gpimg core.
+# --------------------------------------------------------------------------
+
+_INJECTED_GAP = 50_000.0
+
+
+def _phase_sampled_cells(*, ztf_phases, lsst_phases, period=0.5, gap=_INJECTED_GAP):
+    """Two surveys watching one eclipsing-ish variable, each on its own
+    phases, whose difference flux is offset by `gap` because their reference
+    images differ. The variability is large compared to the gap, which is
+    exactly when a difference of medians stops measuring the gap."""
+    import numpy as np
+
+    def cell(phases, offset):
+        ph = np.asarray(phases, dtype=float)
+        # A sharp minimum near phase 0.5 — the eclipse a one-sided cadence
+        # would miss, and the reason a median is not a level.
+        flux = -200_000.0 - 400_000.0 * np.exp(-0.5 * ((ph - 0.5) / 0.06) ** 2)
+        return {
+            "lam": 4800.0,
+            "mjd": (ph * period).tolist(),          # phase → mjd at this period
+            "flux": (flux + offset).tolist(),
+            "eflux": [2_000.0] * len(ph),
+        }
+
+    return cell(ztf_phases, 0.0), cell(lsst_phases, gap)
+
+
+def test_the_reference_step_is_measured_between_the_two_gp_curves():
+    """Both surveys cover the whole cycle here, so the curves agree about the
+    shape and their difference is the injected reference step."""
+    import numpy as np
+    import src.services.lightcurve as lc_mod
+
+    dense = np.linspace(0.0, 1.0, 120, endpoint=False)
+    ztf, lsst = _phase_sampled_cells(ztf_phases=dense, lsst_phases=dense + 0.004)
+    a = lc_mod._fit_one(ztf, "g", "ztf", fold_period=0.5, kernel="matern32")
+    b = lc_mod._fit_one(lsst, "g", "lsst", fold_period=0.5, kernel="matern32")
+    assert a and b
+    shift = lc_mod._shift_from_curves(a, b)
+    assert shift is not None
+    assert abs(shift - _INJECTED_GAP) < 0.15 * _INJECTED_GAP
+
+
+def test_a_cadence_that_straddles_the_eclipse_defeats_the_median_not_the_curves():
+    """THE case this exists for. ZTF's phases avoid the eclipse and LSST's sit
+    in it, so the two medians describe different parts of the light curve and
+    their difference is dominated by real variability — it reports a step many
+    times the true one, and subtracting it would deform the pooled band. The
+    curves are compared at matching phases, so they are not fooled."""
+    import numpy as np
+    from statistics import median
+    import src.services.lightcurve as lc_mod
+
+    ztf_phases = np.linspace(0.0, 0.34, 60)          # out of eclipse
+    lsst_phases = np.linspace(0.30, 0.70, 60)        # through it
+    ztf, lsst = _phase_sampled_cells(
+        ztf_phases=ztf_phases, lsst_phases=lsst_phases)
+
+    # The medians do not merely lose precision, they change SIGN: LSST's
+    # median sits inside the eclipse and ZTF's does not, so the step comes out
+    # at -45,400 for a true +50,000. Subtracting that would pull the two
+    # surveys further apart than leaving them alone.
+    naive = median(lsst["flux"]) - median(ztf["flux"])
+    assert naive < 0 < _INJECTED_GAP
+
+    a = lc_mod._fit_one(ztf, "g", "ztf", fold_period=0.5, kernel="matern32")
+    b = lc_mod._fit_one(lsst, "g", "lsst", fold_period=0.5, kernel="matern32")
+    assert a and b
+    shift = lc_mod._shift_from_curves(a, b)
+    assert shift is not None
+    # Measured where both posteriors are pinned, which is around the 0.30-0.34
+    # overlap: 50,167 against a true 50,000, a 0.3% error where the medians
+    # were out by 191%.
+    assert abs(shift - _INJECTED_GAP) < 0.05 * _INJECTED_GAP
+
+
+def test_disjoint_phase_coverage_measures_nothing_and_says_so():
+    """Differencing two curves where one of them is only its own prior would
+    invent a step. With no shared phases there is nothing to compare, so the
+    estimator declines and the caller falls back to the median."""
+    import numpy as np
+    import src.services.lightcurve as lc_mod
+
+    ztf, lsst = _phase_sampled_cells(
+        ztf_phases=np.linspace(0.00, 0.15, 40),
+        lsst_phases=np.linspace(0.60, 0.75, 40),
+    )
+    a = lc_mod._fit_one(ztf, "g", "ztf", fold_period=0.5, kernel="matern32")
+    b = lc_mod._fit_one(lsst, "g", "lsst", fold_period=0.5, kernel="matern32")
+    assert a and b
+    # The fitted length scale is capped at 0.3 cycles, so a 0.45-cycle gap
+    # between the two coverages cannot be bridged by either posterior.
+    assert lc_mod._shift_from_curves(a, b) is None
+
+
+def test_the_weighted_median_follows_the_weights():
+    """A plain median would take the middle value; weighting pulls it to where
+    the variance says the information is."""
+    import numpy as np
+    import src.services.lightcurve as lc_mod
+
+    v = np.array([0.0, 1.0, 10.0])
+    assert lc_mod._weighted_median(v, np.array([1.0, 1.0, 1.0])) == 1.0
+    assert lc_mod._weighted_median(v, np.array([1.0, 0.01, 0.01])) == 0.0
+    assert lc_mod._weighted_median(v, np.array([0.01, 0.01, 1.0])) == 10.0
+

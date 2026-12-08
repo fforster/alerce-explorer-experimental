@@ -3416,7 +3416,18 @@
     }
     const label = `reference-aligned across ${(gp.surveys || [])
       .map((n) => surveyLabel(n) || n).join("/")}`;
-    return shifts.length ? `${label} (${shifts.join(", ")} nJy)` : label;
+    // The step is normally read off the two surveys' own GP curves where both
+    // are pinned by data. Where their phase coverage never overlaps there is
+    // nothing to compare and the server falls back to a difference of
+    // medians, which mixes real variability into the "reference" step — so
+    // say which estimate is on screen rather than implying the better one.
+    const by_m = gp.align_method || {};
+    let fellBack = false;
+    for (const band of Object.keys(by_m)) {
+      for (const m of Object.values(by_m[band] || {})) if (m === "median") fellBack = true;
+    }
+    const how = fellBack ? ", level from medians — phases do not overlap" : "";
+    return shifts.length ? `${label} (${shifts.join(", ")} nJy${how})` : label + how;
   }
 
   // The GP's time length scale in DAYS, whatever space the fit ran in.
