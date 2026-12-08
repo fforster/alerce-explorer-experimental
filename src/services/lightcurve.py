@@ -697,6 +697,7 @@ async def get_lc_gp_bundle(
     # view — a variable star folded in difference flux — with no overlay at
     # all.
     use_science = bool(science)
+    folding = fold_period is not None and fold_period > 0
 
     # DR rides along only in science mode, for the same reason the chart hides
     # it in Diff mode: archival photometry has no difference flux. `use_dr` is
@@ -732,18 +733,131 @@ async def get_lc_gp_bundle(
     # It goes on the *CPU* pool, not the default `to_thread` one, which the
     # ~20-call crossmatch batch saturates on a 2-vCPU box — that is what made a
     # 1.3 s fit take a minute on a freshly opened object. See services/executors.py.
-    result = await executors.run_cpu(
-        gp_service.fit_multiband_gp,
-        _assemble_gp_series(sources, science=use_science),
-        fold_period=fold_period,
-        per_band_scale=use_science,
-        kernel=kernel,
-    )
+    #
+    # A FOLDED DIFFERENCE fit is fitted once PER SURVEY instead of once over
+    # the pool. See `_fit_per_survey` for why.
+    if folding and not use_science and len(sources) > 1:
+        result = await _fit_per_survey(
+            sources, primary=survey, fold_period=fold_period, kernel=kernel,
+        )
+    else:
+        result = await executors.run_cpu(
+            gp_service.fit_multiband_gp,
+            _assemble_gp_series(sources, science=use_science),
+            fold_period=fold_period,
+            per_band_scale=use_science,
+            kernel=kernel,
+        )
+        result["split"] = False
     result["oid"] = oid
     result["science"] = use_science
     result["dr"] = use_dr
     result["n_dr"] = n_dr
     return result
+
+
+async def _fit_per_survey(
+    sources: list[tuple[str, dict[str, Any]]], *, primary: str,
+    fold_period: float, kernel: str,
+) -> dict[str, Any]:
+    """One folded difference-flux GP per survey, merged into one bundle.
+
+    Difference flux is measured against each survey's OWN template, so for a
+    PERSISTENT object (a variable star, an AGN — anything already present in
+    the reference image) the two surveys' `g` differ by whatever their
+    references differ by. Measured on ZTF17aaansag: ZTF g has median
+    -124,502 nJy against LSST g's -557,900 — **433,000 nJy apart** for the
+    same star over the same phases.
+
+    Pooled into one wavelength channel and then FOLDED, that lands two
+    populations on top of each other at every phase, and no smooth curve
+    passes through a bimodal cloud. The fit's only escape is to shorten the
+    correlation length until neighbouring phases decorrelate and let the
+    jitter absorb the rest, which is exactly what it did: l_t pinned at the
+    0.02-cycle floor of `_PHASE_LS_BOUNDS` with jitter 0.330, against 0.179
+    cycles and jitter 0.061 for the same object fitted from ZTF alone. The
+    overlay came out visibly, wrongly oscillatory.
+
+    Unfolded, the same offset is far less damaging — the surveys largely
+    occupy different stretches of the time axis, so a reference step reads as
+    a slow trend the kernel can absorb rather than as a contradiction at a
+    fixed coordinate — and in SCIENCE flux there is no reference at all. So
+    this split is scoped to the folded difference fit, and only when there is
+    actually more than one survey to split.
+
+    For a TRANSIENT the reference is empty, both surveys measure the same
+    quantity and pooling was always fine; this costs such an object the
+    cross-survey coupling in the one view where the risk of the alternative
+    is a meaningless curve.
+
+    Each fit keeps its own standardization, hyperparameters and
+    covariances. The merged bundle marks itself `split: True` and every grid
+    entry carries its own `survey`, so the client can draw one curve per
+    (survey, band) and give each the offset of the points it belongs to.
+    `cov_offdiag` carries ONE survey's map under the usual "<band>|<band>"
+    keys: the colour panel keys its bands by name and would silently collide
+    on a merged grid, so it is pointed at one internally-consistent fit
+    rather than handed an ambiguous one. That survey is the one contributing
+    the most bands, not the primary — the panel's whole output is colours
+    between bands, and under a ZTF primary the primary would hand it gri
+    (two colours) where LSST offers ugrizy (five). `cov_survey` names it, and
+    the overlay strip reports its hyperparameters, so the two agree about
+    which fit the single-valued numbers describe.
+    """
+    fits: list[tuple[str, dict[str, Any]]] = []
+    for name, bundle in sources:
+        series = _assemble_gp_series([(name, bundle)], science=False)
+        if not series:
+            continue
+        fit = await executors.run_cpu(
+            gp_service.fit_multiband_gp, series,
+            fold_period=fold_period, per_band_scale=False, kernel=kernel,
+        )
+        if fit.get("available") and fit.get("grid"):
+            fits.append((name, fit))
+        else:
+            # One survey having too few points is not a failure of the panel:
+            # the other still has a fit worth drawing.
+            log.info("lc_gp: no folded diff fit for %s: %s", name, fit.get("message"))
+
+    if not fits:
+        # Reuse gp.py's own shape rather than restating it here: the client
+        # reads a fixed set of keys off an unavailable bundle, and two copies
+        # of that contract is how one of them drifts.
+        return gp_service._unavailable(
+            "No survey had enough difference photometry for a folded fit.", kernel
+        )
+
+    grid: list[dict[str, Any]] = []
+    by_survey: dict[str, dict[str, Any]] = {}
+    for name, fit in fits:
+        for g in fit["grid"]:
+            # Stamp the owning survey over whatever the pooled path would have
+            # put there: it is what ties each curve to its own points.
+            grid.append({**g, "survey": name, "surveys": [name]})
+        by_survey[name] = fit["hyperparams"]
+
+    # The reference survey: most bands wins, the primary breaking a tie.
+    ref_name, ref_fit = max(
+        fits, key=lambda nf: (len(nf[1].get("grid") or []), nf[0] == primary),
+    )
+    return {
+        "available": True,
+        "split": True,
+        "surveys": [n for n, _ in fits],
+        "grid": grid,
+        "cov_offdiag": ref_fit.get("cov_offdiag") or {},
+        "cov_survey": ref_name,
+        "kernel": ref_fit.get("kernel", kernel),
+        "hyperparams": ref_fit.get("hyperparams") or {},
+        "hyperparams_by_survey": by_survey,
+        "n_points": sum(int(f.get("n_points") or 0) for _, f in fits),
+        "n_points_by_survey": {n: int(f.get("n_points") or 0) for n, f in fits},
+        "n_bands": len(grid),
+        "folded": True,
+        "period": float(fold_period),
+        "message": "",
+    }
 
 
 # --------------------------------------------------------------------------
