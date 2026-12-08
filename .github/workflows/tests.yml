@@ -63,6 +63,12 @@ jobs:
         run: npm ci
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
+      # src/static/css/main.css is gitignored (it is a build artifact), so
+      # without this the suite ran with NO stylesheet at all and every
+      # `tw-hidden` element was visible to Playwright — which quietly made
+      # every visibility assertion in the tier meaningless.
+      - name: Build Tailwind CSS
+        run: npm run build:css
       # The app is started by Playwright's webServer with the replay transport
       # pointed at the committed fixtures, so the suite runs fully offline.
       - name: Run Playwright E2E tests

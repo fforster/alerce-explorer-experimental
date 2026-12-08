@@ -890,10 +890,19 @@
   // own capability check, so when fastperiod is absent the client never makes
   // a call it knows will fail — the fallback costs no round trip.
   async function compute(panel) {
+    // The server path has NO global in-flight latch. The panel auto-runs when
+    // it opens, so a user who immediately ticks +FP and hits Compute would
+    // otherwise have the click silently swallowed by a request that is still
+    // out — and then watch the earlier result paint over their change. Each
+    // call instead issues its own request under its own key; a response whose
+    // key is no longer wanted is cached and not drawn (see pgSetResult), and
+    // an identical request already in flight is deduped below.
+    //
+    // The in-browser sweep keeps the latch: it is a chunked loop over shared
+    // panel state and genuinely is not reentrant.
+    if (panel.dataset.pgServer === "1") return computeServer(panel);
     if (panel.dataset.pgRunning === "1") return;
-    return panel.dataset.pgServer === "1"
-      ? computeServer(panel)
-      : computeLocal(panel);
+    return computeLocal(panel);
   }
 
   // What the panel is currently asking for. The server rebuilds the same
@@ -965,6 +974,10 @@
       + "&include_fp=" + (includeFp(panel) ? "true" : "false")
       + "&channels=" + encodeURIComponent(channelsParam(chans));
 
+    const inflight = panel.$pgInflight || (panel.$pgInflight = new Set());
+    if (inflight.has(want)) return;   // the same question is already out
+    inflight.add(want);
+
     panel.dataset.pgRunning = "1";
     panel.dataset.pgWantKey = want;
     setStatus(panel,
@@ -972,7 +985,10 @@
       + describeChannels(chans) + fpSuffix(panel, null) + "…", "busy");
 
     const slot = document.getElementById("periodogram-result-slot-" + oidOf(panel));
-    const done = () => { panel.dataset.pgRunning = "0"; };
+    const done = () => {
+      inflight.delete(want);
+      if (!inflight.size) panel.dataset.pgRunning = "0";
+    };
     try {
       await Promise.resolve(
         window.htmx.ajax("GET", url, slot || "#periodogram-result-slot-" + oidOf(panel))
