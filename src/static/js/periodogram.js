@@ -344,10 +344,7 @@
       // removes. Drawn the same way so the panel reads identically.
       dip_periodogram: null,
       alt_period: null,
-      candidates: (topPeaks || []).map((pk, i) => ({
-        rank: i, period: pk.x, y: pk.y, score: pk.y,
-        model: "gls", K: 4, on_curve: true,
-      })),
+      candidates: (topPeaks || []).map(peakToCandidate),
     });
   }
 
@@ -600,8 +597,21 @@
     panel.dataset.pgSelectedPeriod = String(period);
     const input = panel.querySelector("[data-pg-period]");
     if (input) input.value = period.toPrecision(15);
+    // Where this period sits in the ranking, if anywhere. Resolved HERE, in
+    // the one function every selection path funnels through, so a marker
+    // click, the alt button and the stepper cannot disagree about which
+    // candidate is current.
+    const idx = candIndexFor(panel, period);
+    if (idx >= 0) panel.dataset.pgCandIndex = String(idx);
+    else delete panel.dataset.pgCandIndex;
+    paintStepper(panel);
     const display = panel.querySelector("[data-pg-display]");
-    if (display) display.textContent = `P = ${period.toPrecision(10)} d`;
+    if (display) {
+      const cands = panel.$pgCands || [];
+      const tag = idx >= 0
+        ? ` \u00b7 #${idx + 1} ${describeCandidate(cands[idx])}` : "";
+      display.textContent = `P = ${period.toPrecision(10)} d${tag}`;
+    }
     // Move the dashed vertical reference line.
     const chart = charts.get(canvas);
     if (chart) {
@@ -872,6 +882,7 @@
       candidates: peaks, alt_period: null, dip_periodogram: null,
       thinned: false, periodogram: { period: [] },
     });
+    setCandidates(panel, peaks.map(peakToCandidate));
     selectPeriod(canvas, bestPeriod);
 
     setStatus(
@@ -1102,6 +1113,9 @@
     if (canvas) renderBundle(canvas, bundle);
     paintAltButton(panel, bundle.alt_period);
     paintKey(panel, bundle);
+    // Stash the ranking BEFORE selecting, so selectPeriod can resolve the
+    // chosen period to its rank and the stepper opens on "#1/n".
+    setCandidates(panel, bundle.candidates);
     // The fold defaults to the RANKED period, never the curve's maximum.
     selectPeriod(canvas, bundle.period);
     const flagged = (bundle.channel_stats || [])
@@ -1126,6 +1140,104 @@
     return p == null ? "—" : Number(p).toPrecision(7);
   }
 
+  // ------------------------------------------------------------------
+  // Candidate navigation: the "\u2039 #k/n \u203a" stepper
+  // ------------------------------------------------------------------
+  //
+  // `alt` used to be a ONE-WAY jump. Nothing walked back to the ranked best
+  // period, so recovering it meant recomputing \u2014 a round trip on the server
+  // engine and minutes on the fallback, to re-derive a number the panel was
+  // still holding. The ranked candidate list already is the answer:
+  // fastperiod returns it best-first, and the fallback's top peaks are
+  // normalised into the same shape, so the stepper walks one list on both
+  // engines.
+  //
+  // It steps in RANK order, not period order: "previous" means "better fit",
+  // which is the question someone stepping through candidates is asking.
+  // Period order is what the x axis is for.
+  const CAND_EPS = 1e-9;
+
+  // Normalise a fallback peak into the server's candidate shape \u2014 the same
+  // normalisation renderPeriodogramChart does, hoisted so the stepper, the
+  // markers and the colour key all read ONE list whichever engine ran.
+  function peakToCandidate(pk, i) {
+    return {
+      rank: i, period: pk.x, y: pk.y, score: pk.y,
+      model: "gls", K: 4, on_curve: true,
+    };
+  }
+
+  function setCandidates(panel, cands) {
+    panel.$pgCands = (cands || []).filter((c) => c && c.period > 0);
+    paintStepper(panel);
+  }
+
+  // Index of `period` in the stashed list, or -1. Deliberately an EXACT
+  // match (1e-9 relative): \u00d72 / \u00f72 and manual entry land *near* a candidate
+  // often enough, and labelling such a value "#2" would misreport what is
+  // folded \u2014 candidate #2's period is its own fitted value, not twice #1's.
+  function candIndexFor(panel, period) {
+    const cands = panel.$pgCands || [];
+    for (let i = 0; i < cands.length; i++) {
+      if (Math.abs(cands[i].period - period) <= CAND_EPS * period) return i;
+    }
+    return -1;
+  }
+
+  // "fourier K=2" / "box1" \u2014 the model fastperiod ranked a candidate by.
+  function describeCandidate(c) {
+    if (!c) return "";
+    return `${c.model || "?"}${c.K > 0 ? ` K=${c.K}` : ""}`;
+  }
+
+  // Step the selection through the list. From OFF-LIST (after \u00d72, \u00f72 or a
+  // manual period) EITHER direction returns to #1: the user has left the
+  // ranking, and "take me back to the best" is the only unambiguous reading
+  // left. Resuming at the last visited rank would make the first press look
+  // broken, since that rank is exactly where they stepped away from.
+  function stepCandidate(panel, delta) {
+    const cands = panel.$pgCands || [];
+    if (!cands.length) return;
+    const cur = parseInt(panel.dataset.pgCandIndex, 10);
+    const next = isFinite(cur)
+      ? Math.min(cands.length - 1, Math.max(0, cur + delta))
+      : 0;
+    const canvas = panel.querySelector("canvas.periodogram-canvas");
+    selectPeriod(canvas, cands[next].period);
+  }
+
+  function paintStepper(panel) {
+    const group = panel.querySelector("[data-pg-step]");
+    if (!group) return;
+    const cands = panel.$pgCands || [];
+    // One candidate is not a list to step through, and zero means the engine
+    // produced none; either way the arrows would be dead controls.
+    if (cands.length < 2) {
+      group.classList.add("tw-hidden");
+      return;
+    }
+    group.classList.remove("tw-hidden");
+    const cur = parseInt(panel.dataset.pgCandIndex, 10);
+    const on = isFinite(cur);
+    const label = panel.querySelector("[data-pg-rank]");
+    if (label) {
+      label.textContent = on
+        ? `#${cur + 1}/${cands.length}` : `\u2014/${cands.length}`;
+      label.title = on
+        ? `Ranked candidate ${cur + 1} of ${cands.length} `
+          + `(${describeCandidate(cands[cur])}, score `
+          + `${Number(cands[cur].score).toPrecision(4)}). Best-ranked first; `
+          + `step with the arrows.`
+        : `The folded period is off the ranked list (\u00d72, \u00f72 or manual `
+          + `entry). ${cands.length} candidates available \u2014 either arrow `
+          + `returns to #1, the best-ranked.`;
+    }
+    const prev = panel.querySelector("[data-pg-prev]");
+    const next = panel.querySelector("[data-pg-next]");
+    if (prev) prev.disabled = on && cur <= 0;
+    if (next) next.disabled = on && cur >= cands.length - 1;
+  }
+
   function paintAltButton(panel, altPeriod) {
     const btn = panel.querySelector("[data-pg-alt]");
     if (!btn) return;
@@ -1135,7 +1247,9 @@
       btn.classList.remove("tw-hidden");
       btn.title = "Fold at fastperiod's ranked alternative in the "
         + "P/2 - P - 2P family. Not a guess: it is a candidate the search "
-        + "evaluated and placed second.";
+        + "evaluated and placed second \u2014 and it is a position in the "
+        + "same list the \u2039 / \u203a arrows walk, so this jump is not "
+        + "one-way.";
     } else {
       delete panel.dataset.pgAltPeriod;
       btn.classList.add("tw-hidden");
@@ -1244,6 +1358,16 @@
       }
     });
 
+    // Walk the ranking. The counterpart to `alt`: that button is a jump to
+    // one particular candidate, these walk the whole list in both
+    // directions, so no selection the panel can make is a dead end.
+    const prevBtn = panel.querySelector("[data-pg-prev]");
+    if (prevBtn) prevBtn.addEventListener(
+      "click", () => stepCandidate(panel, -1));
+    const nextBtn = panel.querySelector("[data-pg-next]");
+    if (nextBtn) nextBtn.addEventListener(
+      "click", () => stepCandidate(panel, +1));
+
     const dbl = panel.querySelector("[data-pg-double]");
     if (dbl) dbl.addEventListener("click", () => {
       const v = parseFloat(panel.dataset.pgSelectedPeriod);
@@ -1266,6 +1390,10 @@
       const lcCanvasId = panel.dataset.lcTarget;
       if (lcCanvasId && window.lcSetFoldPeriod) window.lcSetFoldPeriod(lcCanvasId, null);
       delete panel.dataset.pgSelectedPeriod;
+      // Nothing is folded, so nothing is the current candidate. The list
+      // itself survives, so the arrows still walk back into it.
+      delete panel.dataset.pgCandIndex;
+      paintStepper(panel);
       const display = panel.querySelector("[data-pg-display]");
       if (display) display.textContent = "";
       // Erase the dashed vertical reference line.
@@ -1362,5 +1490,10 @@
     isBandVisible, isUsablePoint, signedDiffFlux, visibleChannels,
     channelsParam, getDetDataByBand, currentMode, includeFp,
     narrowRangeForFallback, FALLBACK_PMIN, FALLBACK_PMAX,
+    // Candidate navigation. selectPeriod is the single funnel every
+    // selection path goes through, so it is where the rank is resolved and
+    // the only place a test can reach an OFF-list period.
+    setCandidates, candIndexFor, stepCandidate, peakToCandidate,
+    describeCandidate, selectPeriod,
   };
 })();
