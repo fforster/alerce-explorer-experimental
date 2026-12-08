@@ -689,3 +689,80 @@ describe("ZTF difference flux carries its sign (isdiffpos)", () => {
     expect(T.projectPoint(neg, "flux", "sci", null, 0, 0).y).toBe(900);
   });
 });
+
+describe("computeOffsetMap — centring on the GP's measured reference step", () => {
+  const band = (name, fluxes) => ({
+    name, points: fluxes.map((f, i) => ({ mjd: i, flux: f, isdiffpos: 1, sci_flux: f })),
+  });
+  // ZTF's epochs catch the bright half of the cycle, LSST's the faint half,
+  // and the two templates are 500 nJy apart. Each survey's OWN median is
+  // therefore a mixture of its own coverage, not a reference level: the
+  // medians are 1000 apart where the true step is 500.
+  const straddled = (gp) => ({
+    $lcOffset: "on", $lcOffsetCenter: "median", $lcOffsetStep: 0,
+    $lcSurvey: "ztf", $lcFold: "fold", $lcPeriod: 0.5,
+    $lcRaw: { bands: [band("g", [900, 1000, 1100])], fpBands: [] },
+    $lcXRaw: { survey: "lsst", bands: [band("g", [-100, 0, 100])], fpBands: [] },
+    $lcGp: gp,
+  });
+  const alignedGp = (extra = {}) => ({
+    available: true, aligned: true, folded: true, science: false, period: 0.5,
+    align_by_survey: { g: { ztf: 0, lsst: -500 } },
+    grid: [{ band: "g", align_survey: "ztf" }],
+    ...extra,
+  });
+
+  test("the step comes from the GP, not from each survey's own median", () => {
+    const m = T.computeOffsetMap(straddled(alignedGp()), "flux", "diff", {}, null);
+    // LSST's points sit 500 below ZTF's frame, so its Δ must be 500 higher —
+    // NOT the 1000 its own median would have asked for.
+    expect(m.get("lsst:g") - m.get("ztf:g")).toBeCloseTo(500, 6);
+  });
+
+  test("...which is what lands both surveys on the one merged curve", () => {
+    const m = T.computeOffsetMap(straddled(alignedGp()), "flux", "diff", {}, null);
+    const y = (flux, survey) => T.projectPoint(
+      { mjd: 1, flux, isdiffpos: 1 }, "flux", "diff", null, 0, m.get(`${survey}:g`)).y;
+    // One epoch of each survey that IS the same point of the light curve:
+    // ZTF 900 against LSST 900-500 = 400. They coincide.
+    expect(y(900, "ztf")).toBeCloseTo(y(400, "lsst"), 6);
+  });
+
+  test("without the GP it falls back to each series' own statistic", () => {
+    const m = T.computeOffsetMap(straddled(null), "flux", "diff", {}, null);
+    expect(m.get("lsst:g") - m.get("ztf:g")).toBeCloseTo(1000, 6);
+  });
+
+  test("the shifts are only applied to the state they were measured on", () => {
+    const d = (chart) => {
+      const m = T.computeOffsetMap(chart, "flux", "diff", {}, null);
+      return m.get("lsst:g") - m.get("ztf:g");
+    };
+    // A fit for another period, an unfolded chart, or a science-flux fit says
+    // nothing about this axis — each falls back to the per-series statistic.
+    expect(d(straddled(alignedGp({ period: 0.9 })))).toBeCloseTo(1000, 6);
+    expect(d(straddled(alignedGp({ science: true })))).toBeCloseTo(1000, 6);
+    expect(d({ ...straddled(alignedGp()), $lcFold: "off" })).toBeCloseTo(1000, 6);
+    expect(d(straddled(alignedGp({ aligned: false })))).toBeCloseTo(1000, 6);
+  });
+
+  test("a magnitude axis gets no part of it — a flux step is not a mag step", () => {
+    // Diff x Mag keys per survey too (the key follows the SOURCE), but the
+    // shift is a flux and would be meaningless added to a magnitude.
+    const m = T.computeOffsetMap(straddled(alignedGp()), "mag", "diff", {}, null);
+    expect(T.offsetIsAdditive("mag", "diff")).toBe(false);
+    // Both keys exist and neither was moved by the GP's nJy step.
+    expect(m.has("lsst:g")).toBe(true);
+    expect(m.has("ztf:g")).toBe(true);
+  });
+
+  test("the step is scaled into the sample's units, not added raw", () => {
+    // fluxesOfBand multiplies by 10^(0.4(A+mu)); the shift is raw nJy, so it
+    // has to travel through the same factor or the two disagree by it.
+    const ext = { g: 0.5 };
+    const mu = 2.0;
+    const m = T.computeOffsetMap(straddled(alignedGp()), "flux", "diff", ext, mu);
+    const scale = Math.pow(10, 0.4 * (0.5 + 2.0));
+    expect(m.get("lsst:g") - m.get("ztf:g")).toBeCloseTo(500 * scale, 4);
+  });
+});
