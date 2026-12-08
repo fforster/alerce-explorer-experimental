@@ -23,6 +23,7 @@ from . import executors
 from . import fp_flags
 from . import gp as gp_service
 from . import lc_cache
+from . import periodogram as periodogram_service
 from . import ztf_dr as ztf_dr_service
 from .features import extract_parametric_fits, pick_default_version
 from .normalize import normalize_dets
@@ -483,35 +484,72 @@ def _clamp_dr_radius(radius: float | None) -> float:
     return min(max(r, lo), hi)
 
 
+def _iter_points(
+    bundle: dict[str, Any], key: str, *, skipped: dict[str, int] | None = None
+):
+    """Yield `(band_name, point)` for every row under `bundle[key]`
+    (`"bands"` = detections, `"forced_phot_bands"` = forced photometry),
+    **skipping any point that carries a forced-photometry quality flag**.
+
+    This is the ONE place unreliable photometry is kept out of a fit. The GP
+    reaches it through `_iter_band_points` below and the period search through
+    `_assemble_period_channels`; neither re-implements the skip, so the rule
+    cannot drift between them. Keeping flagged points out of the GP is also
+    what keeps them out of the colour-evolution panel, which derives from the
+    GP grid rather than from the light curve.
+
+    Detections never carry a flag, by design — the lsst-real criteria describe
+    forced photometry only — so this only ever bites FP. The chart still draws
+    those points, marked grey, so the exclusion is visible rather than silent,
+    and it is independent of the legend's "flagged" row, which is draw-only:
+    a fit must never depend on a display toggle. See services/fp_flags.py and
+    domain trap #21.
+
+    `skipped`, when given, is incremented per band name with the number of
+    flagged rows dropped. It exists so a caller can *report* the exclusion
+    without re-testing `flag_step` itself — the period-search panel says how
+    many points it dropped, and a second copy of the predicate out there is
+    precisely how the two engines would come to disagree."""
+    for band in bundle.get(key) or []:
+        name = band.get("name")
+        for p in band.get("points") or []:
+            if p.get("flag_step"):
+                if skipped is not None:
+                    skipped[name] = skipped.get(name, 0) + 1
+                continue
+            yield name, p
+
+
 def _iter_band_points(
     bundle: dict[str, Any], survey: str, key: str, flux_key: str, eflux_key: str
 ):
-    """Yield (band_name, lambda_eff, mjd, flux, eflux) for every usable row
-    under `bundle[key]` (`"bands"` = detections, `"forced_phot_bands"` = FP),
-    reading `flux_key` (`"flux"` for difference flux, `"sci_flux"` for science
-    flux). Rows missing the chosen flux are skipped — so a science-flux fit
-    naturally drops difference-only epochs. Bands without a configured central
-    wavelength (an `unknown` bucket) are skipped too.
+    """Yield (band_name, lambda_eff, mjd, flux, eflux) for every usable row —
+    `_iter_points` plus the central-wavelength lookup the GP needs.
 
-    Points carrying a forced-photometry quality flag are skipped as well. This
-    is the ONLY place that keeps unreliable photometry out of the GP, and
-    therefore out of the colour-evolution panel, which derives from the GP grid
-    rather than from the light curve. Detections never carry a flag, so this
-    only ever bites forced photometry. The chart still draws these points —
-    marked — so the exclusion is visible rather than silent."""
+    Reads `flux_key` (`"flux"` for difference flux, `"sci_flux"` for science
+    flux); rows missing the chosen flux are skipped, so a science-flux fit
+    naturally drops difference-only epochs. Bands without a configured central
+    wavelength (an `unknown` bucket) are skipped too — that requirement is the
+    GP's alone, which is why it lives here and not in `_iter_points`: the
+    period search is happy to use a band whose wavelength nobody configured."""
     wl = SC(survey).band_wavelengths
-    for band in bundle.get(key) or []:
-        lam = wl.get(band.get("name"))
+    signed = flux_key == "flux"
+    for name, p in _iter_points(bundle, key):
+        lam = wl.get(name)
         if lam is None:
             continue
-        for p in band.get("points") or []:
-            mjd = p.get("mjd")
-            flux = p.get(flux_key)
-            if mjd is None or flux is None:
-                continue
-            if p.get("flag_step"):
-                continue
-            yield band.get("name"), lam, mjd, flux, p.get(eflux_key)
+        mjd = p.get("mjd")
+        flux = p.get(flux_key)
+        if mjd is None or flux is None:
+            continue
+        # ZTF reports |difference flux| with the direction in `isdiffpos`;
+        # LSST's is already signed and carries isdiffpos=None. Fitting the
+        # rectified value makes the GP chase a mirrored light curve, and —
+        # worse — disagree with the points it is drawn over, which the chart
+        # now signs too. Science flux is a real flux and is left alone.
+        if signed and p.get("isdiffpos") == -1:
+            flux = -flux
+        yield name, lam, mjd, flux, p.get(eflux_key)
 
 
 def _assemble_gp_series(
@@ -699,4 +737,217 @@ async def get_lc_gp_bundle(
     result["science"] = use_science
     result["dr"] = use_dr
     result["n_dr"] = n_dr
+    return result
+
+
+# --------------------------------------------------------------------------
+# Period search (services/periodogram.py)
+# --------------------------------------------------------------------------
+
+def parse_channels(spec: str | None) -> set[tuple[str, str]] | None:
+    """Parse the client's visible-channel list, `"lsst:g,lsst:r,ztf:g"`.
+
+    `None` (absent or empty) means "every channel", which is what a client
+    that cannot enumerate the legend should get.
+
+    The returned set is built **only from pairs that exist in SURVEY_CONFIG** —
+    unknown tokens are dropped, not echoed. That matters beyond tidiness: the
+    canonical form derived from this set is what the route sends back to the
+    browser inside an inline `<script>`, and `tojson_compact` is a bare
+    `json.dumps`, which does not escape `</script>`. Whitelisting here is what
+    stops a crafted query parameter from becoming markup. See
+    `canonical_channels`.
+    """
+    if not spec or not spec.strip():
+        return None
+    out: set[tuple[str, str]] = set()
+    for token in spec.split(",")[:_MAX_CHANNEL_TOKENS]:
+        token = token.strip().lower()
+        if ":" not in token:
+            continue
+        survey, _, band = token.partition(":")
+        try:
+            cfg = SC(survey)
+        except ValueError:
+            continue
+        if band in cfg.band_codes:
+            out.add((survey, band))
+    return out or None
+
+
+def canonical_channels(allowed: set[tuple[str, str]] | None) -> str:
+    """Render a parsed channel set back to its canonical string.
+
+    Sorted and deduped so it is a stable cache key on both sides, and built
+    from SURVEY_CONFIG entries rather than from user input so it is safe to
+    embed in the fragment (see `parse_channels`).
+    """
+    if not allowed:
+        return ""
+    return ",".join(f"{s}:{b}" for s, b in sorted(allowed))
+
+
+#: Bound on the client's channel list. Nine channels exist today; anything far
+#: past that is a malformed or hostile query string, not a light curve.
+_MAX_CHANNEL_TOKENS = 64
+
+
+def _assemble_period_channels(
+    sources: list[tuple[str, dict[str, Any]]],
+    *,
+    mode: str,
+    include_fp: bool,
+    allowed: set[tuple[str, str]] | None,
+) -> list[dict[str, Any]]:
+    """Build one fastperiod channel per (survey, band).
+
+    **Not pooled by band letter**, unlike `_assemble_gp_series`: the GP's
+    kernel axis is wavelength, so merging ZTF g into LSST g is the point
+    there, whereas fastperiod gives each channel its own constant and
+    amplitude and the two telescopes are better off apart. See
+    `SurveyConfig.band_codes`.
+
+    Detections and forced photometry for one band land in the **same** channel
+    — one band code, one fitted constant — rather than two, which is what
+    fastperiod's per-band model expects. Forced photometry rides along only
+    when `include_fp`; flagged FP points never do, because every row here
+    comes through `_iter_points`.
+
+    `allowed` is the client's visible-channel whitelist (`None` = everything).
+    Each returned channel also carries the counts the panel's status line
+    needs, including how many flagged points were skipped — a silent drop is
+    how a user ends up puzzled that their point count doesn't add up.
+    """
+    chans: dict[tuple[str, str], dict[str, Any]] = {}
+
+    for survey, bundle in sources:
+        if not isinstance(bundle, dict):
+            continue
+        eps = periodogram_service.error_floor_eps(survey) if mode == "diff_flux" else None
+        codes = SC(survey).band_codes
+        keys = ["bands"] + (["forced_phot_bands"] if include_fp else [])
+        for key in keys:
+            is_fp = key == "forced_phot_bands"
+
+            def channel(name: str) -> dict[str, Any] | None:
+                if (code := codes.get(name)) is None:
+                    return None
+                if allowed is not None and (survey, name) not in allowed:
+                    return None
+                c = chans.get((survey, name))
+                if c is None:
+                    c = chans[(survey, name)] = {
+                        "survey": survey, "band": name, "code": code,
+                        "mjd": [], "value": [], "error": [],
+                        "n_det": 0, "n_fp": 0, "n_fp_flagged_skipped": 0,
+                        "n_unusable": 0,
+                    }
+                return c
+
+            # The flagged-point skip happens inside _iter_points and nowhere
+            # else; `skipped` is how we learn what it dropped, so the counter
+            # cannot drift away from the filter it reports on.
+            skipped: dict[str, int] = {}
+            for name, p in _iter_points(bundle, key, skipped=skipped):
+                c = channel(name)
+                if c is None:
+                    continue
+                ve = periodogram_service.value_and_error(p, mode, eps=eps)
+                if ve is None:
+                    # Most often a science-flux mode on a survey or epoch that
+                    # has none — worth reporting, not worth failing.
+                    c["n_unusable"] += 1
+                    continue
+                value, error = ve
+                c["mjd"].append(float(p["mjd"]))
+                c["value"].append(value)
+                c["error"].append(error)
+                c["n_fp" if is_fp else "n_det"] += 1
+            for name, n in skipped.items():
+                if (c := channel(name)) is not None:
+                    c["n_fp_flagged_skipped"] += n
+
+    return [chans[k] for k in sorted(chans)]
+
+
+async def get_periodogram_bundle(
+    *,
+    survey: str,
+    oid: str,
+    mode: str = periodogram_service.DEFAULT_MODE,
+    pmin: float | None = None,
+    pmax: float | None = None,
+    include_fp: bool = False,
+    channels: str | None = None,
+    oversample: int | None = None,
+) -> dict[str, Any]:
+    """Run one period search for an object and shape it for the panel.
+
+    Reuses the already-memoized `get_lc_fp_bundle` / `get_lc_xsurvey_bundle`,
+    so the expensive part — the upstream download — is shared with the detail
+    view that has usually just fetched it. The scan itself is ~40 ms and is
+    not cached server-side: keying a result on mode × range × channel set
+    would be an unbounded key space against `lc_cache`'s 32-entry *memory*
+    cap, evicting the light-curve bundles that actually matter. The browser
+    caches per variant instead.
+
+    `oversample` is accepted and echoed but **not used**: fastperiod chooses
+    its own scan grid, and `find_period`'s periodogram is returned "exactly as
+    scanned" so that the candidates and the curve come from one pass. Asking
+    `fastperiod.periodogram()` for a finer curve would draw something the
+    ranking never saw. The parameter survives only so the fallback engine's
+    cache key and the server's are the same shape.
+    """
+    pmin, pmax = periodogram_service.clamp_period_range(pmin, pmax)
+    if mode not in periodogram_service.MODES:
+        mode = periodogram_service.DEFAULT_MODE
+    allowed = parse_channels(channels)
+
+    echo = {
+        "oid": oid, "survey": survey, "mode": mode,
+        "pmin": pmin, "pmax": pmax,
+        "include_fp": bool(include_fp),
+        # The canonical, whitelisted form — never the raw query value.
+        "channels": canonical_channels(allowed),
+        "oversample": int(oversample or 0),
+    }
+
+    if not periodogram_service.available():
+        return periodogram_service.unavailable(
+            periodogram_service.unavailable_reason(), **echo
+        )
+
+    primary = await get_lc_fp_bundle(survey=survey, oid=oid)
+    if primary is None:
+        primary = await get_lightcurve(survey=survey, oid=oid)
+    sources: list[tuple[str, dict[str, Any]]] = [(survey, primary)]
+
+    try:
+        xbundle = await get_lc_xsurvey_bundle(survey=survey, oid=oid)
+    except Exception as e:  # pragma: no cover - network/lookup tolerance
+        log.warning("periodogram: xsurvey lookup failed (%s/%s): %s", survey, oid, e)
+        xbundle = None
+    if isinstance(xbundle, dict) and xbundle.get("survey"):
+        sources.append((xbundle["survey"], xbundle))
+
+    chans = _assemble_period_channels(
+        sources, mode=mode, include_fp=bool(include_fp), allowed=allowed
+    )
+
+    result = await executors.run_cpu(
+        periodogram_service.find_period, chans, pmin=pmin, pmax=pmax,
+    )
+    # Echo the REQUEST, never the outcome: the client attributes a response by
+    # comparing these against the state it asked from. `include_fp` stays true
+    # even if every forced-photometry point turned out to be flagged, or the
+    # browser waits forever for a reply it has already received.
+    result.update(echo)
+    # Per-channel counts the status line reports (how many points, and how
+    # many flagged ones were dropped). Separate from `channels_used`, which
+    # only knows about what reached the solver.
+    result["channel_stats"] = [
+        {k: c[k] for k in
+         ("survey", "band", "n_det", "n_fp", "n_fp_flagged_skipped", "n_unusable")}
+        for c in chans
+    ]
     return result

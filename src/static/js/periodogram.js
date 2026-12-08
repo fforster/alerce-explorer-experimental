@@ -34,6 +34,10 @@
   //
   // Each cycles to the next on the toolbar button.
   const FLUX_MODES = ["diff_flux", "sci_flux", "sci_mag"];
+  // Difference flux is fastperiod's native input and what its benchmarks use,
+  // so it leads. The panel used to default to sci_mag, which remains a good
+  // choice for variable stars and is one click away.
+  const DEFAULT_FLUX_MODE = "diff_flux";
   const FLUX_LABELS = { diff_flux: "Diff flux", sci_flux: "Sci flux", sci_mag: "Sci mag" };
   const ABZP_NJY = 31.4;
   const LN10_OVER_2P5 = Math.log(10) / 2.5;
@@ -43,20 +47,97 @@
   // for excluding a band/survey from the periodogram: hiding an LC legend
   // entry hides it from us too. Unknown pairs (no matching dataset) are
   // treated as visible — better to include data than to silently drop it.
-  function isBandVisible(lcChart, survey, bandName) {
+  // `kind` is "det" or "fp". Matching is on `ds.$band`, NOT `ds.label`:
+  // forced-photometry datasets are labelled "g (FP)" while `$band` is plain
+  // "g" on both kinds, so label matching would never find an FP dataset.
+  function isBandVisible(lcChart, survey, bandName, kind) {
     const datasets = lcChart && lcChart.data && lcChart.data.datasets;
     if (!datasets) return true;
+    const want = kind || "det";
     for (let i = 0; i < datasets.length; i++) {
       const ds = datasets[i];
-      if (ds.$kind === "det" && ds.$survey === survey && ds.label === bandName) {
-        return lcChart.isDatasetVisible(i);
-      }
+      if (ds.$kind !== want || ds.$survey !== survey) continue;
+      if ((ds.$band || ds.label) !== bandName) continue;
+      return lcChart.isDatasetVisible(i);
     }
     return true;
   }
 
+  // Flagged forced photometry is NEVER an input, on either engine.
+  //
+  // Deliberately independent of `chart.$lcHideFlagged`: that legend row is
+  // draw-only (domain trap #21), and a fit whose inputs depended on a display
+  // toggle would silently change under a user who was only tidying the plot.
+  // The server enforces the same rule in lightcurve._iter_points.
+  function isUsablePoint(p) {
+    return !!p && isFinite(p.mjd) && !p.flag_step;
+  }
+
+  // ZTF reports |difference flux|, with the sign in `isdiffpos`; LSST flux is
+  // already signed and carries isdiffpos=null. Rectified flux folds every
+  // dimming into a brightening, which halves the apparent period of exactly
+  // the eclipsing binaries a period search is most often pointed at. The same
+  // correction is applied server-side in periodogram.value_and_error.
+  function signedDiffFlux(p) {
+    return p.flux == null ? null : p.flux * (p.isdiffpos === -1 ? -1 : 1);
+  }
+
+  // Every (survey, band) channel the LC is currently showing, with whether
+  // its forced photometry is showing too. Both engines derive their input set
+  // from this one function, so the server is asked for exactly the channels
+  // the in-browser fallback would have used.
+  function visibleChannels(lcChart, includeFp) {
+    const out = [];
+    if (!lcChart) return out;
+    const seen = new Set();
+    const sources = [];
+    if (lcChart.$lcRaw) {
+      sources.push({ survey: lcChart.$lcSurvey || "", raw: lcChart.$lcRaw });
+    }
+    if (lcChart.$lcXRaw && lcChart.$lcXRaw.survey) {
+      sources.push({ survey: lcChart.$lcXRaw.survey, raw: lcChart.$lcXRaw });
+    }
+    for (const src of sources) {
+      const names = [];
+      for (const b of (src.raw.bands || [])) names.push(b.name);
+      // An FP-only band has no detection dataset at all; it still joins when
+      // +FP is on, or a band with only forced photometry would be unreachable.
+      if (includeFp) for (const b of (src.raw.fpBands || [])) names.push(b.name);
+      for (const name of names) {
+        if (!name) continue;
+        const key = src.survey + ":" + name;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (!isBandVisible(lcChart, src.survey, name, "det")) continue;
+        out.push({
+          survey: src.survey,
+          band: name,
+          fp: !!includeFp && isBandVisible(lcChart, src.survey, name, "fp"),
+        });
+      }
+    }
+    return out;
+  }
+
+  // "lsst:g,lsst:r,ztf:g" — sorted and deduped so the client and the server
+  // agree on one canonical string, which doubles as the per-variant cache key.
+  function channelsParam(channels) {
+    return channels.map((c) => `${c.survey}:${c.band}`).sort().join(",");
+  }
+
   function surveyLabel(s) {
     return s === "lsst" ? "LSST" : (s === "ztf" ? "ZTF" : (s || ""));
+  }
+
+  function currentMode(panel) {
+    return FLUX_MODES.includes(panel.dataset.fluxType)
+      ? panel.dataset.fluxType : DEFAULT_FLUX_MODE;
+  }
+
+  // Opt-in: forced photometry is off until the user ticks it, so no existing
+  // result changes under anyone. Flagged FP is excluded either way.
+  function includeFp(panel) {
+    return panel.dataset.pgFp === "1";
   }
 
   // Pull (MJD, value, error) tuples from the LC chart, *grouped by band*
@@ -68,41 +149,70 @@
   // input. Each band's inverse-variance-weighted mean is subtracted in
   // place so the residuals are centered; per-band arrays let the GLS fit a
   // separate sinusoid per band at each frequency (see `compute`).
-  function getDetDataByBand(lcChart, mode) {
+  function getDetDataByBand(lcChart, mode, includeFp) {
     const sources = [];
     const primarySurvey = lcChart.$lcSurvey || "";
-    if (lcChart.$lcRaw && Array.isArray(lcChart.$lcRaw.bands)) {
-      sources.push({ survey: primarySurvey, bands: lcChart.$lcRaw.bands });
+    if (lcChart.$lcRaw) {
+      sources.push({ survey: primarySurvey, raw: lcChart.$lcRaw });
     }
-    if (lcChart.$lcXRaw && Array.isArray(lcChart.$lcXRaw.bands) && lcChart.$lcXRaw.survey) {
-      sources.push({ survey: lcChart.$lcXRaw.survey, bands: lcChart.$lcXRaw.bands });
+    if (lcChart.$lcXRaw && lcChart.$lcXRaw.survey) {
+      sources.push({ survey: lcChart.$lcXRaw.survey, raw: lcChart.$lcXRaw });
+    }
+    // One channel per (survey, band): a band's detections and its forced
+    // photometry share a bucket, so a single weighted mean is subtracted and
+    // the GLS fits the band once — matching what the server hands fastperiod.
+    const byChannel = new Map();
+    let nFlaggedSkipped = 0;
+    for (const src of sources) {
+      const groups = [{ bands: src.raw.bands || [], kind: "det" }];
+      if (includeFp) groups.push({ bands: src.raw.fpBands || [], kind: "fp" });
+      for (const group of groups) {
+        for (const band of group.bands) {
+          if (!band || !band.name) continue;
+          if (!isBandVisible(lcChart, src.survey, band.name, "det")) continue;
+          if (group.kind === "fp"
+              && !isBandVisible(lcChart, src.survey, band.name, "fp")) continue;
+          const key = src.survey + "|" + band.name;
+          let bucket = byChannel.get(key);
+          if (!bucket) {
+            bucket = { mjd: [], val: [], err: [], name: band.name, survey: src.survey };
+            byChannel.set(key, bucket);
+          }
+          for (const p of (band.points || [])) {
+            if (p && p.flag_step) { nFlaggedSkipped += 1; continue; }
+            if (!isUsablePoint(p)) continue;
+            let value, error;
+            if (mode === "sci_flux") {
+              value = p.sci_flux; error = p.e_sci_flux;
+            } else if (mode === "sci_mag") {
+              // Convert sci_flux to AB mag; small-error linearization for σ_mag
+              // matches the LC panel's mag-error convention.
+              if (p.sci_flux == null || !(p.sci_flux > 0)) continue;
+              if (p.e_sci_flux == null || !(p.e_sci_flux > 0)) continue;
+              value = ABZP_NJY - 2.5 * Math.log10(p.sci_flux);
+              error = p.e_sci_flux / p.sci_flux / LN10_OVER_2P5;
+            } else {
+              // diff_flux (default) — signed, see signedDiffFlux.
+              value = signedDiffFlux(p); error = p.e_flux;
+            }
+            if (value == null || error == null || !(error > 0)) continue;
+            bucket.mjd.push(p.mjd); bucket.val.push(value); bucket.err.push(error);
+          }
+        }
+      }
     }
     const bands = [];
-    for (const src of sources) {
-      for (const band of src.bands) {
-        if (!isBandVisible(lcChart, src.survey, band.name)) continue;
-        const mjd = [], val = [], err = [];
-        for (const p of (band.points || [])) {
-          if (!isFinite(p.mjd)) continue;
-          let value, error;
-          if (mode === "sci_flux") {
-            value = p.sci_flux; error = p.e_sci_flux;
-          } else if (mode === "sci_mag") {
-            // Convert sci_flux to AB mag; small-error linearization for σ_mag
-            // matches the LC panel's mag-error convention.
-            if (p.sci_flux == null || !(p.sci_flux > 0)) continue;
-            if (p.e_sci_flux == null || !(p.e_sci_flux > 0)) continue;
-            value = ABZP_NJY - 2.5 * Math.log10(p.sci_flux);
-            error = p.e_sci_flux / p.sci_flux / LN10_OVER_2P5;
-          } else {
-            // diff_flux (default)
-            value = p.flux; error = p.e_flux;
-          }
-          if (value == null || error == null || !(error > 0)) continue;
-          mjd.push(p.mjd); val.push(value); err.push(error);
-        }
+    bands.nFlaggedSkipped = nFlaggedSkipped;
+    {
+      for (const bucket of byChannel.values()) {
+        const { mjd, val, err } = bucket;
+        const band = { name: bucket.name };
+        const src = { survey: bucket.survey };
         if (mjd.length === 0) continue;
-        // Inverse-variance weighted mean for this band.
+        // Inverse-variance weighted mean for this channel. The fallback's
+        // basis needs centred residuals; fastperiod fits its own per-band
+        // constant instead, which is the one place the two engines
+        // legitimately preprocess differently.
         let wSum = 0, wvSum = 0;
         for (let i = 0; i < val.length; i++) {
           const w = 1 / (err[i] * err[i]);
@@ -122,6 +232,15 @@
       }
     }
     return bands;
+  }
+
+  // " (+FP)" / " (+FP, 7 flagged skipped)" — appended to the band list so the
+  // status line accounts for every point the user might expect to see. A
+  // silent drop is how someone ends up puzzled that the count doesn't add up.
+  function fpSuffix(panel, bandData) {
+    if (!includeFp(panel)) return "";
+    const n = (bandData && bandData.nFlaggedSkipped) || 0;
+    return n ? ` (+FP, ${n} flagged skipped)` : " (+FP)";
   }
 
   // "LSST: g r · ZTF: g" — used in the status line so the user can see at a
@@ -183,17 +302,71 @@
     return peaks;
   }
 
+  function isClickableDataset(chart, idx) {
+    const ds = chart && chart.data && chart.data.datasets[idx];
+    return !!(ds && ds.$pgClickable);
+  }
+
+  // Height for the alternative-period marker: read off the curve, like the
+  // candidates, because alt_period's score is in different units again.
+  function altHeight(bundle) {
+    const match = (bundle.candidates || []).find(
+      (c) => Math.abs(c.period - bundle.alt_period) / bundle.alt_period < 1e-6);
+    if (match) return match.y;
+    const pgm = bundle.periodogram || { period: [], power: [] };
+    let best = 0.02, bestD = Infinity;
+    for (let i = 0; i < pgm.period.length; i++) {
+      const d = Math.abs(Math.log(pgm.period[i]) - Math.log(bundle.alt_period));
+      if (d < bestD) { bestD = d; best = pgm.power[i]; }
+    }
+    return best;
+  }
+
+  // The fallback engine's renderer: synthesise the same bundle shape the
+  // server sends, so there is exactly ONE drawing path and the two engines
+  // cannot drift apart visually.
   function renderPeriodogramChart(canvas, frequencies, power, topPeaks) {
-    const prior = charts.get(canvas);
-    if (prior) prior.destroy();
     // `frequencies`/`power` arrive as Float64Array. Calling `.map()` on a
     // typed array coerces non-numeric returns to NaN, which would silently
-    // erase the whole line dataset — only the (plain) topPeaks would
-    // render. Build the {x, y} pairs with an explicit loop instead.
-    const data = new Array(frequencies.length);
+    // erase the whole line dataset — build the arrays with explicit loops.
+    const period = new Array(frequencies.length);
+    const pw = new Array(frequencies.length);
     for (let i = 0; i < frequencies.length; i++) {
-      data[i] = { x: 1.0 / frequencies[i], y: power[i] };
+      period[i] = 1.0 / frequencies[i];
+      pw[i] = power[i];
     }
+    renderBundle(canvas, {
+      available: true,
+      method: "Multi-harmonic GLS (in-browser)",
+      periodogram: { period, power: pw },
+      // The fallback has no eclipse channel and no ranked alternative: its
+      // peaks ARE its candidates, which is exactly the limitation fastperiod
+      // removes. Drawn the same way so the panel reads identically.
+      dip_periodogram: null,
+      alt_period: null,
+      candidates: (topPeaks || []).map((pk, i) => ({
+        rank: i, period: pk.x, y: pk.y, score: pk.y,
+        model: "gls", K: 4, on_curve: true,
+      })),
+    });
+  }
+
+  function renderBundle(canvas, bundle) {
+    const prior = charts.get(canvas);
+    if (prior) prior.destroy();
+    const pgm = (bundle && bundle.periodogram) || { period: [], power: [] };
+    const data = new Array(pgm.period.length);
+    for (let i = 0; i < pgm.period.length; i++) {
+      data[i] = { x: pgm.period[i], y: pgm.power[i] };
+    }
+    const dipRaw = bundle && bundle.dip_periodogram;
+    const dipData = dipRaw ? dipRaw.period.map(
+      (x, i) => ({ x, y: dipRaw.power[i] })) : null;
+    const candData = (bundle.candidates || []).map((c) => ({
+      x: c.period, y: c.y, $cand: c,
+    }));
+    const altData = bundle.alt_period > 0
+      ? [{ x: bundle.alt_period, y: altHeight(bundle) }] : [];
     // Draw a dashed vertical line at the currently-selected period so the
     // user can see what's pinned without hunting for the peak label. The
     // line is read from `chart.$selectedPeriod` (set by `selectPeriod`)
@@ -260,7 +433,7 @@
       data: {
         datasets: [
           {
-            label: "Multi-harmonic GLS",
+            label: bundle.method || "Periodogram",
             data,
             borderColor: "#1976d2",
             backgroundColor: "#1976d222",
@@ -269,13 +442,33 @@
             showLine: true,
             borderWidth: 1.5,
           },
+          // The eclipse (dip-event) channel, when it ran. OMITTED rather than
+          // added-and-hidden, so the colour key below can honestly say the
+          // channel did not run instead of showing a legend for an empty
+          // trace. Violet because blue, red and amber are already spoken for
+          // by the curve, the selection and the pipeline line.
+          ...(dipData ? [{
+            label: "Eclipse channel",
+            data: dipData,
+            borderColor: "#a371f7",
+            backgroundColor: "#a371f722",
+            pointRadius: 0,
+            pointHitRadius: 0,
+            showLine: true,
+            borderWidth: 1.2,
+          }] : []),
           {
-            // Top peaks. `pointHitRadius` is generous (24 px) so clicking
-            // *near* a peak snaps to its exact period rather than picking
-            // the slightly-off x under the cursor — important on the log
-            // axis where small pixel offsets are big period offsets.
-            label: "Top peaks",
-            data: topPeaks || [],
+            // Ranked candidates. `pointHitRadius` is generous (24 px) so
+            // clicking *near* one snaps to its exact period rather than the
+            // slightly-off x under the cursor — important on a log axis where
+            // small pixel offsets are big period offsets.
+            //
+            // These are the point of the panel: the chosen period is often
+            // NOT the tallest peak, because candidates are ranked by exact
+            // model fits rather than by height. Drawing them is how a user
+            // sees why a shorter, taller peak lost.
+            label: "Candidates",
+            data: candData,
             borderColor: "#f85149",
             backgroundColor: "#f8514988",
             pointRadius: 5,
@@ -283,7 +476,20 @@
             pointStyle: "crossRot",
             pointBorderWidth: 2,
             showLine: false,
+            $pgClickable: true,
           },
+          ...(altData.length ? [{
+            label: "Alternative",
+            data: altData,
+            borderColor: "#58a6ff",
+            backgroundColor: "#58a6ff88",
+            pointRadius: 7,
+            pointHitRadius: 24,
+            pointStyle: "star",
+            pointBorderWidth: 2,
+            showLine: false,
+            $pgClickable: true,
+          }] : []),
         ],
       },
       plugins: [verticalSelectedPlugin, verticalPipelinePlugin],
@@ -301,7 +507,15 @@
           },
           y: {
             min: 0, max: 1.1,
-            title: { display: true, text: "MH-GLS score", color: "#a6a6a6", font: { size: 10 } },
+            title: {
+              display: true,
+              // Both engines normalise to [0, 1] — fastperiod reports a
+              // fractional chi-squared reduction, the fallback a normalised
+              // multi-harmonic score — so one axis serves both.
+              text: bundle.method && bundle.method.indexOf("fastperiod") === 0
+                ? "Δχ² fraction" : "MH-GLS score",
+              color: "#a6a6a6", font: { size: 10 },
+            },
             ticks: { color: "#6e6e6e", font: { size: 9 } },
             grid: { color: "#2c2c2c" },
           },
@@ -334,19 +548,20 @@
           // hit radius). Lets users see they can click to snap-select.
           const peakHits = c.getElementsAtEventForMode(
             evt, "point", { intersect: true }, false,
-          ).filter((e) => e.datasetIndex === 1);
+          ).filter((e) => isClickableDataset(c, e.datasetIndex));
           c.canvas.style.cursor = peakHits.length > 0 ? "pointer" : "crosshair";
         },
         onClick(evt) {
-          // Prefer a peak under the cursor (intersect-true honors the
-          // peaks dataset's pointHitRadius = 24 px). Falls back to the
-          // raw clicked period if no peak is in range.
+          // Prefer a marker under the cursor (intersect-true honours the
+          // 24 px pointHitRadius). Candidates and the alternative are both
+          // clickable; the bare curve still folds where you click, as a
+          // manual override for anything the ranking didn't consider.
           const peakHits = chart.getElementsAtEventForMode(
             evt, "point", { intersect: true }, false,
-          ).filter((e) => e.datasetIndex === 1);
+          ).filter((e) => isClickableDataset(chart, e.datasetIndex));
           if (peakHits.length > 0) {
-            const idx = peakHits[0].index;
-            const peak = chart.data.datasets[1].data[idx];
+            const hit = peakHits[0];
+            const peak = chart.data.datasets[hit.datasetIndex].data[hit.index];
             if (peak && peak.x > 0) {
               selectPeriod(canvas, peak.x);
               return;
@@ -498,7 +713,12 @@
     return total;
   }
 
-  async function compute(panel) {
+  // The in-browser multi-harmonic GLS. This was the only engine; it is now
+  // the FALLBACK, run when the server could not import fastperiod (which has
+  // no wheel off Linux x86-64) or when the server call failed. Everything
+  // below the data gathering is unchanged, and tests-js/periodogram.test.js
+  // still pins its numerics.
+  async function computeLocal(panel) {
     if (panel.dataset.pgRunning === "1") return;
     const lcCanvasId = panel.dataset.lcTarget;
     const lcChart = window.lcGetChart && window.lcGetChart(lcCanvasId);
@@ -506,9 +726,8 @@
       setStatus(panel, "Light curve not ready.", "error");
       return;
     }
-    const mode = FLUX_MODES.includes(panel.dataset.fluxType)
-      ? panel.dataset.fluxType : "sci_mag";
-    const bandData = getDetDataByBand(lcChart, mode);
+    const mode = currentMode(panel);
+    const bandData = getDetDataByBand(lcChart, mode, includeFp(panel));
     if (bandData.length === 0) {
       setStatus(
         panel,
@@ -566,7 +785,7 @@
 
     panel.dataset.pgRunning = "1";
     const nBands = bandData.length;
-    const bandDesc = describeBands(bandData);
+    const bandDesc = describeBands(bandData) + fpSuffix(panel, bandData);
     setStatus(
       panel,
       `Computing ${nFreq.toLocaleString()} freqs · ${bandDesc}…`,
@@ -645,6 +864,14 @@
 
     const canvas = panel.querySelector("canvas.periodogram-canvas");
     if (canvas) renderPeriodogramChart(canvas, freqArr, normMH, peaks);
+    // The fallback has no ranked alternative and no eclipse channel; the key
+    // and the hidden alt button say so rather than leaving stale server state
+    // on screen after a mid-session fallback.
+    paintAltButton(panel, null);
+    paintKey(panel, {
+      candidates: peaks, alt_period: null, dip_periodogram: null,
+      thinned: false, periodogram: { period: [] },
+    });
     selectPeriod(canvas, bestPeriod);
 
     setStatus(
@@ -653,6 +880,308 @@
       null,
     );
     panel.dataset.pgRunning = "0";
+  }
+
+  // ------------------------------------------------------------------
+  // Server engine (services/periodogram.py, fastperiod)
+  // ------------------------------------------------------------------
+
+  // Dispatch. `data-pg-server` is stamped by the template from the server's
+  // own capability check, so when fastperiod is absent the client never makes
+  // a call it knows will fail — the fallback costs no round trip.
+  async function compute(panel) {
+    // The server path has NO global in-flight latch. The panel auto-runs when
+    // it opens, so a user who immediately ticks +FP and hits Compute would
+    // otherwise have the click silently swallowed by a request that is still
+    // out — and then watch the earlier result paint over their change. Each
+    // call instead issues its own request under its own key; a response whose
+    // key is no longer wanted is cached and not drawn (see pgSetResult), and
+    // an identical request already in flight is deduped below.
+    //
+    // The in-browser sweep keeps the latch: it is a chunked loop over shared
+    // panel state and genuinely is not reentrant.
+    if (panel.dataset.pgServer === "1") return computeServer(panel);
+    if (panel.dataset.pgRunning === "1") return;
+    return computeLocal(panel);
+  }
+
+  // What the panel is currently asking for. The server rebuilds the same
+  // string from the parameters it echoes back, and a response whose key no
+  // longer matches is cached but not drawn.
+  //
+  // This matters more here than for an overlay: selectPeriod FOLDS the user's
+  // main light curve, so a stale reply would re-fold at a period belonging to
+  // inputs they have already changed — and every input (flux mode, +FP, the
+  // LC legend) is changeable while a request is in flight.
+  function pgDesiredKey(panel, lcChart) {
+    const chans = visibleChannels(lcChart, includeFp(panel));
+    return [
+      currentMode(panel),
+      readNum(panel, "[data-pg-min]", 0.025),
+      readNum(panel, "[data-pg-max]", 1000),
+      includeFp(panel) ? "fp:1" : "fp:0",
+      channelsParam(chans),
+    ].join("|");
+  }
+
+  // Rebuilt from the bundle's OWN echoed fields, never from a shared loading
+  // flag — the same discipline the GP overlay uses for its fold/kernel echo.
+  function pgBundleKey(bundle) {
+    return [
+      bundle.mode || "",
+      Number(bundle.pmin),
+      Number(bundle.pmax),
+      bundle.include_fp ? "fp:1" : "fp:0",
+      bundle.channels || "",
+    ].join("|");
+  }
+
+  function readNum(panel, sel, dflt) {
+    const el = panel.querySelector(sel);
+    const v = el ? parseFloat(el.value) : NaN;
+    return isFinite(v) && v > 0 ? v : dflt;
+  }
+
+  async function computeServer(panel) {
+    const lcCanvasId = panel.dataset.lcTarget;
+    const lcChart = window.lcGetChart && window.lcGetChart(lcCanvasId);
+    if (!lcChart) {
+      setStatus(panel, "Light curve not ready.", "error");
+      return;
+    }
+    const chans = visibleChannels(lcChart, includeFp(panel));
+    if (!chans.length) {
+      setStatus(panel,
+        "No bands selected — toggle bands on in the Light curve legend.",
+        "error");
+      return;
+    }
+    const want = pgDesiredKey(panel, lcChart);
+
+    const cache = panel.$pgCache || (panel.$pgCache = {});
+    if (cache[want]) {           // the user's back-and-forth, served locally
+      panel.dataset.pgWantKey = want;
+      applyBundle(panel, cache[want]);
+      return;
+    }
+
+    const base = panel.dataset.pgUrl;
+    if (!base) return fallbackOnce(panel, "No period-search endpoint.");
+    const url = base
+      + "&mode=" + encodeURIComponent(currentMode(panel))
+      + "&pmin=" + encodeURIComponent(readNum(panel, "[data-pg-min]", 0.025))
+      + "&pmax=" + encodeURIComponent(readNum(panel, "[data-pg-max]", 1000))
+      + "&include_fp=" + (includeFp(panel) ? "true" : "false")
+      + "&channels=" + encodeURIComponent(channelsParam(chans));
+
+    const inflight = panel.$pgInflight || (panel.$pgInflight = new Set());
+    if (inflight.has(want)) return;   // the same question is already out
+    inflight.add(want);
+
+    panel.dataset.pgRunning = "1";
+    panel.dataset.pgWantKey = want;
+    setStatus(panel,
+      `Searching (${panel.dataset.pgEngine || "server"}) · `
+      + describeChannels(chans) + fpSuffix(panel, null) + "…", "busy");
+
+    const slot = document.getElementById("periodogram-result-slot-" + oidOf(panel));
+    const done = () => {
+      inflight.delete(want);
+      if (!inflight.size) panel.dataset.pgRunning = "0";
+    };
+    try {
+      await Promise.resolve(
+        window.htmx.ajax("GET", url, slot || "#periodogram-result-slot-" + oidOf(panel))
+      );
+      done();
+    } catch (e) {
+      // A hard network failure never reaches pgSetResult, so the fallback has
+      // to be triggered from here as well as from an available:false bundle.
+      done();
+      fallbackOnce(panel, "Period search request failed.");
+    }
+  }
+
+  function oidOf(panel) {
+    return (panel.dataset.lcTarget || "").replace(/^lc-canvas-/, "");
+  }
+
+  function describeChannels(chans) {
+    const bySurvey = new Map();
+    for (const c of chans) {
+      if (!bySurvey.has(c.survey)) bySurvey.set(c.survey, []);
+      bySurvey.get(c.survey).push(c.band);
+    }
+    const order = ["lsst", "ztf", ...[...bySurvey.keys()].filter(
+      (s) => s !== "lsst" && s !== "ztf")];
+    const parts = [];
+    for (const s of order) {
+      const bands = bySurvey.get(s);
+      if (bands && bands.length) parts.push(`${surveyLabel(s)}: ${bands.join(" ")}`);
+    }
+    return parts.join(" · ");
+  }
+
+  // One-way latch: a server that is failing must not be able to ping-pong the
+  // panel between engines on every click.
+  function fallbackOnce(panel, why) {
+    if (panel.dataset.pgFellBack === "1") return;
+    panel.dataset.pgFellBack = "1";
+    panel.dataset.pgServer = "0";
+    revealFallbackControls(panel);
+    const narrowed = narrowRangeForFallback(panel);
+    setStatus(
+      panel,
+      `${why} Using the in-browser GLS`
+      + (narrowed ? `, over ${narrowed} d.` : "."),
+      "error",
+    );
+    return computeLocal(panel);
+  }
+
+  // fastperiod's envelope is [0.025, 1000] d, which the C core sweeps in ~40 ms
+  // and the browser cannot. Dropping to the fallback with those numbers still
+  // in the boxes would start a ~580k-frequency sweep the user never asked for,
+  // so pull them back to the range this panel shipped with before the server
+  // engine existed — and say so in the status line rather than silently
+  // searching somewhere else than the inputs claim.
+  const FALLBACK_PMIN = 0.1;
+  const FALLBACK_PMAX = 100;
+
+  function narrowRangeForFallback(panel) {
+    const lo = panel.querySelector("[data-pg-min]");
+    const hi = panel.querySelector("[data-pg-max]");
+    if (!lo || !hi) return "";
+    const curLo = parseFloat(lo.value);
+    const curHi = parseFloat(hi.value);
+    if (!(curLo < FALLBACK_PMIN) && !(curHi > FALLBACK_PMAX)) return "";
+    if (curLo < FALLBACK_PMIN) lo.value = String(FALLBACK_PMIN);
+    if (curHi > FALLBACK_PMAX) hi.value = String(FALLBACK_PMAX);
+    return `${lo.value}–${hi.value}`;
+  }
+
+  // The oversample input is hidden in server mode because fastperiod chooses
+  // its own grid — a live-looking control the engine ignores is a lie. When
+  // we drop to the fallback, which does honour it, it has to come back.
+  function revealFallbackControls(panel) {
+    panel.querySelectorAll("[data-pg-fallback-only]").forEach((el) => {
+      el.classList.remove("tw-hidden");
+    });
+    panel.querySelectorAll("[data-pg-server-only]").forEach((el) => {
+      el.classList.add("tw-hidden");
+    });
+  }
+
+  // Entry point for the server fragment.
+  window.pgSetResult = function (canvasId, bundle) {
+    const panel = document.querySelector(
+      `[data-pg-panel][data-lc-target="${canvasId}"]`);
+    if (!panel || !bundle || typeof bundle !== "object") return;
+    panel.dataset.pgRunning = "0";
+
+    if (!bundle.available) {
+      if (bundle.retry_local === false) {
+        // A user-fixable input problem: a local recompute of the same bad
+        // inputs would fail identically, just more slowly.
+        setStatus(panel, bundle.message || "Period search unavailable.", "error");
+        return;
+      }
+      return fallbackOnce(panel, bundle.message || "Period search unavailable.");
+    }
+
+    const key = pgBundleKey(bundle);
+    const cache = panel.$pgCache || (panel.$pgCache = {});
+    cache[key] = bundle;
+    // Cache always, draw only when it is still what the panel is waiting for.
+    if (panel.dataset.pgWantKey && panel.dataset.pgWantKey !== key) return;
+    applyBundle(panel, bundle);
+  };
+
+  function applyBundle(panel, bundle) {
+    const canvas = panel.querySelector("canvas.periodogram-canvas");
+    if (canvas) renderBundle(canvas, bundle);
+    paintAltButton(panel, bundle.alt_period);
+    paintKey(panel, bundle);
+    // The fold defaults to the RANKED period, never the curve's maximum.
+    selectPeriod(canvas, bundle.period);
+    const flagged = (bundle.channel_stats || [])
+      .reduce((a, c) => a + (c.n_fp_flagged_skipped || 0), 0);
+    const chans = (bundle.channel_stats || []).map(
+      (c) => ({ survey: c.survey, band: c.band }));
+    const fp = bundle.include_fp
+      ? (flagged ? ` (+FP, ${flagged} flagged skipped)` : " (+FP)") : "";
+    const drawn = (bundle.periodogram && bundle.periodogram.period || []).length;
+    const scanned = bundle.n_scanned || drawn;
+    const doubled = bundle.doubled ? " · eclipse prior doubled it" : "";
+    setStatus(
+      panel,
+      `P = ${fmtPeriod(bundle.period)} d · ${bundle.n_points} pts `
+      + `(${FLUX_LABELS[bundle.mode] || bundle.mode}) · ${describeChannels(chans)}${fp}`
+      + ` · ${scanned.toLocaleString()} freqs scanned${doubled}`,
+      null,
+    );
+  }
+
+  function fmtPeriod(p) {
+    return p == null ? "—" : Number(p).toPrecision(7);
+  }
+
+  function paintAltButton(panel, altPeriod) {
+    const btn = panel.querySelector("[data-pg-alt]");
+    if (!btn) return;
+    if (altPeriod > 0) {
+      panel.dataset.pgAltPeriod = String(altPeriod);
+      btn.textContent = `alt ${Number(altPeriod).toPrecision(6)} d`;
+      btn.classList.remove("tw-hidden");
+      btn.title = "Fold at fastperiod's ranked alternative in the "
+        + "P/2 - P - 2P family. Not a guess: it is a candidate the search "
+        + "evaluated and placed second.";
+    } else {
+      delete panel.dataset.pgAltPeriod;
+      btn.classList.add("tw-hidden");
+    }
+  }
+
+  // Colour key under the canvas. Cheaper than a Chart.js legend in a panel
+  // this short, and — unlike a legend — it can state an ABSENCE, which is the
+  // point for the eclipse channel: "not run" is information.
+  function paintKey(panel, bundle) {
+    const el = panel.querySelector("[data-pg-key]");
+    if (!el) return;
+    const bits = ["— periodogram"];
+    const n = (bundle.candidates || []).length;
+    if (n) bits.push(`✕ candidates (${n})`);
+    if (bundle.alt_period > 0) bits.push("★ alternative");
+    bits.push(bundle.dip_periodogram ? "— eclipse channel"
+                                     : "eclipse channel: not run");
+    if (bundle.thinned) {
+      bits.push(`curve thinned to ${
+        (bundle.periodogram.period || []).length.toLocaleString()} pts`);
+    }
+    el.textContent = bits.join(" · ");
+  }
+
+  // First-open auto-run, SERVER ENGINE ONLY.
+  //
+  // Auto-running is justified by the search costing ~40 ms on the server. The
+  // in-browser engine over the same period range is a ~580k-frequency sweep —
+  // minutes, chunked at 50 ms a slice — so starting one unasked would freeze
+  // the panel for every user on a platform fastperiod has no wheel for, and
+  // block their Compute click behind the `pgRunning` latch while it ground
+  // away at a range they never chose. There it waits for Compute, as it
+  // always did.
+  //
+  // Deferred a frame so the slot is laid out and Chart.js measures a real
+  // canvas, and skipped when the light curve hasn't landed yet — the user's
+  // Compute click will work once it has.
+  function autoCompute(slot) {
+    const panel = slot.querySelector("[data-pg-panel]");
+    if (!panel || panel.dataset.pgAutoRan === "1") return;
+    if (panel.dataset.pgServer !== "1") return;
+    const lcChart = window.lcGetChart && window.lcGetChart(panel.dataset.lcTarget);
+    if (!lcChart) return;
+    panel.dataset.pgAutoRan = "1";
+    setTimeout(() => compute(panel), 0);
   }
 
   // Bind one panel's controls. Uses dataset attributes so the markup is
@@ -665,7 +1194,7 @@
     if (fluxToggle) {
       // Initial label → match whatever mode the template wrote.
       const initial = FLUX_MODES.includes(panel.dataset.fluxType)
-        ? panel.dataset.fluxType : "sci_mag";
+        ? panel.dataset.fluxType : DEFAULT_FLUX_MODE;
       panel.dataset.fluxType = initial;
       fluxToggle.textContent = FLUX_LABELS[initial];
       fluxToggle.addEventListener("click", () => {
@@ -689,6 +1218,31 @@
         }
       });
     }
+
+    // +FP. Opt-in, so no existing result changes under anyone. Ticking it
+    // invalidates nothing automatically — the result only moves on Compute —
+    // but the panel's own cache is keyed on it, so flipping back and forth
+    // after the first run of each is instant.
+    const fpBox = panel.querySelector("[data-pg-fp]");
+    if (fpBox) {
+      panel.dataset.pgFp = fpBox.checked ? "1" : "0";
+      fpBox.addEventListener("change", () => {
+        panel.dataset.pgFp = fpBox.checked ? "1" : "0";
+      });
+    }
+
+    // Fold at fastperiod's ranked alternative in the P/2-P-2P family. Kept
+    // alongside the manual x2 / /2 below rather than replacing them: the
+    // alternative is one the ranking actually considered, while x2 and /2 are
+    // unconstrained moves to anywhere.
+    const alt = panel.querySelector("[data-pg-alt]");
+    if (alt) alt.addEventListener("click", () => {
+      const v = parseFloat(panel.dataset.pgAltPeriod);
+      if (v > 0) {
+        const canvas = panel.querySelector("canvas.periodogram-canvas");
+        selectPeriod(canvas, v);
+      }
+    });
 
     const dbl = panel.querySelector("[data-pg-double]");
     if (dbl) dbl.addEventListener("click", () => {
@@ -764,6 +1318,12 @@
       if (am) am.classList.add("tw-hidden");
       if (ce) ce.classList.add("tw-hidden");
       pg.classList.remove("tw-hidden");
+      // Run once when the panel opens, so the period is simply there. The
+      // search is ~40 ms server-side; the in-browser fallback is slower, but
+      // it is the same work the user was about to ask for by hand. Only the
+      // first open auto-runs — after that the result moves on Compute alone,
+      // so nothing recomputes behind the user's back.
+      autoCompute(pg);
     } else {
       pg.classList.add("tw-hidden");
       // Restore color evolution if GP is the active overlay, else the residuals.
@@ -795,5 +1355,12 @@
   // factory) plus the peak finder, so the Vitest suite can inject a synthetic
   // sinusoid and confirm the period is recovered without a Chart.js panel.
   // Not used by any runtime code path.
-  window.__pgTest = { makeMhScratch, mhPowerAtFreq, findTopPeaks };
+  window.__pgTest = {
+    // The fallback engine's numerics (unchanged).
+    makeMhScratch, mhPowerAtFreq, findTopPeaks,
+    // Input selection, shared by both engines.
+    isBandVisible, isUsablePoint, signedDiffFlux, visibleChannels,
+    channelsParam, getDetDataByBand, currentMode, includeFp,
+    narrowRangeForFallback, FALLBACK_PMIN, FALLBACK_PMAX,
+  };
 })();

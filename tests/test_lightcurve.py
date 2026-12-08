@@ -921,3 +921,173 @@ def test_unflagged_bundle_feeds_every_point_to_the_gp():
     got = list(_iter_band_points(b, "lsst", "forced_phot_bands", "flux", "e_flux"))
     assert len(got) == 1
     assert b["n_fp_flagged"] == 0
+
+
+# ==========================================================================
+# Period-search channel assembly (feeds services/periodogram.py)
+# ==========================================================================
+
+from src.services.lightcurve import (  # noqa: E402
+    _assemble_period_channels,
+    canonical_channels,
+    parse_channels,
+)
+
+
+def _pt(mjd, flux=100.0, **kw):
+    p = {"mjd": mjd, "flux": flux, "e_flux": 10.0,
+         "sci_flux": 500.0, "e_sci_flux": 20.0, "isdiffpos": None}
+    p.update(kw)
+    return p
+
+
+def _src(survey, bands=None, fp=None):
+    return (survey, {
+        "bands": [{"name": n, "points": p} for n, p in (bands or {}).items()],
+        "forced_phot_bands": [{"name": n, "points": p} for n, p in (fp or {}).items()],
+    })
+
+
+def test_channels_are_per_survey_and_band_never_pooled():
+    """The opposite of _assemble_gp_series, which pools ZTF g onto LSST g
+    because its kernel axis is wavelength. fastperiod's band index is just a
+    channel, so the telescopes stay apart."""
+    out = _assemble_period_channels(
+        [_src("lsst", {"g": [_pt(1.0)]}), _src("ztf", {"g": [_pt(2.0)]})],
+        mode="diff_flux", include_fp=False, allowed=None,
+    )
+    assert [(c["survey"], c["band"], c["code"]) for c in out] == [
+        ("lsst", "g", 1), ("ztf", "g", 6),
+    ]
+
+
+def test_forced_photometry_is_absent_unless_asked_for():
+    src = _src("lsst", {"g": [_pt(1.0)]}, {"g": [_pt(2.0), _pt(3.0)]})
+    off = _assemble_period_channels([src], mode="diff_flux",
+                                    include_fp=False, allowed=None)
+    assert (off[0]["n_det"], off[0]["n_fp"]) == (1, 0)
+    on = _assemble_period_channels([src], mode="diff_flux",
+                                   include_fp=True, allowed=None)
+    assert (on[0]["n_det"], on[0]["n_fp"]) == (1, 2)
+
+
+def test_detections_and_fp_share_one_channel():
+    """One band code, one fitted constant — fastperiod models a band once."""
+    out = _assemble_period_channels(
+        [_src("lsst", {"g": [_pt(1.0)]}, {"g": [_pt(2.0)]})],
+        mode="diff_flux", include_fp=True, allowed=None,
+    )
+    assert len(out) == 1
+    assert len(out[0]["mjd"]) == 2
+
+
+def test_flagged_forced_photometry_never_enters_and_is_counted():
+    out = _assemble_period_channels(
+        [_src("lsst", {"g": [_pt(1.0)]},
+              {"g": [_pt(2.0), _pt(3.0, flag_step=5), _pt(4.0, flag_step=2)]})],
+        mode="diff_flux", include_fp=True, allowed=None,
+    )
+    assert out[0]["n_fp"] == 1
+    assert out[0]["n_fp_flagged_skipped"] == 2
+    assert 3.0 not in out[0]["mjd"] and 4.0 not in out[0]["mjd"]
+
+
+def test_the_visible_channel_whitelist_is_honoured():
+    out = _assemble_period_channels(
+        [_src("lsst", {"g": [_pt(1.0)], "r": [_pt(2.0)]}),
+         _src("ztf", {"g": [_pt(3.0)]})],
+        mode="diff_flux", include_fp=False, allowed={("lsst", "g"), ("ztf", "g")},
+    )
+    assert [(c["survey"], c["band"]) for c in out] == [("lsst", "g"), ("ztf", "g")]
+
+
+def test_ztf_difference_flux_sign_reaches_the_channel():
+    out = _assemble_period_channels(
+        [_src("ztf", {"g": [_pt(1.0, flux=500.0, isdiffpos=-1),
+                            _pt(2.0, flux=500.0, isdiffpos=1)]})],
+        mode="diff_flux", include_fp=False, allowed=None,
+    )
+    assert out[0]["value"] == [-500.0, 500.0]
+
+
+def test_sci_mag_mode_drops_epochs_with_no_science_flux_and_counts_them():
+    out = _assemble_period_channels(
+        [_src("lsst", {"g": [_pt(1.0), _pt(2.0, sci_flux=None)]})],
+        mode="sci_mag", include_fp=False, allowed=None,
+    )
+    assert len(out[0]["mjd"]) == 1
+    assert out[0]["n_unusable"] == 1
+
+
+def test_bands_with_no_fastperiod_code_are_dropped():
+    out = _assemble_period_channels(
+        [_src("lsst", {"g": [_pt(1.0)], "unknown": [_pt(2.0)]})],
+        mode="diff_flux", include_fp=False, allowed=None,
+    )
+    assert [c["band"] for c in out] == ["g"]
+
+
+def test_parse_channels_canonicalises_and_whitelists():
+    # Unknown surveys, unknown bands and junk tokens are dropped rather than
+    # echoed — the parsed set is what gets embedded in an inline <script>.
+    got = parse_channels("ZTF:g, lsst:r,lsst:r,nope:g,lsst:zz,garbage")
+    assert got == {("ztf", "g"), ("lsst", "r")}
+    assert canonical_channels(got) == "lsst:r,ztf:g"
+
+
+def test_parse_channels_treats_absent_as_everything():
+    assert parse_channels(None) is None
+    assert parse_channels("") is None
+    assert parse_channels("   ") is None
+    assert parse_channels("nothing:valid") is None
+    assert canonical_channels(None) == ""
+
+
+def test_parse_channels_cannot_smuggle_markup():
+    """`tojson_compact` is a bare json.dumps and the fragment uses |safe, so a
+    raw echo of this value would close the script tag. Only whitelisted pairs
+    survive, so nothing to echo."""
+    assert parse_channels("lsst:g</script><script>alert(1)</script>") is None
+    assert "<" not in canonical_channels(parse_channels("lsst:g,<x>"))
+
+
+def test_parse_channels_caps_the_token_count():
+    assert parse_channels(",".join(["lsst:g"] * 5000)) == {("lsst", "g")}
+
+
+def test_gp_input_signs_ztf_difference_flux():
+    """ZTF reports |difference flux| with the direction in isdiffpos. Fitting
+    the rectified value makes the GP chase a mirrored light curve and disagree
+    with the points it is drawn over, which the chart signs."""
+    from src.services.lightcurve import _iter_band_points
+
+    bundle = {"bands": [{"name": "g", "points": [
+        {"mjd": 1.0, "flux": 500.0, "e_flux": 10.0, "isdiffpos": -1},
+        {"mjd": 2.0, "flux": 500.0, "e_flux": 10.0, "isdiffpos": 1},
+    ]}]}
+    got = [f for _, _, _, f, _ in
+           _iter_band_points(bundle, "ztf", "bands", "flux", "e_flux")]
+    assert got == [-500.0, 500.0]
+
+
+def test_gp_input_leaves_science_flux_alone():
+    """Science flux is a real flux; isdiffpos says nothing about it."""
+    from src.services.lightcurve import _iter_band_points
+
+    bundle = {"bands": [{"name": "g", "points": [
+        {"mjd": 1.0, "sci_flux": 900.0, "e_sci_flux": 20.0, "isdiffpos": -1},
+    ]}]}
+    got = [f for _, _, _, f, _ in
+           _iter_band_points(bundle, "ztf", "bands", "sci_flux", "e_sci_flux")]
+    assert got == [900.0]
+
+
+def test_gp_input_leaves_lsst_signed_flux_alone():
+    from src.services.lightcurve import _iter_band_points
+
+    bundle = {"bands": [{"name": "g", "points": [
+        {"mjd": 1.0, "flux": -500.0, "e_flux": 10.0, "isdiffpos": None},
+    ]}]}
+    got = [f for _, _, _, f, _ in
+           _iter_band_points(bundle, "lsst", "bands", "flux", "e_flux")]
+    assert got == [-500.0]

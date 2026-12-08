@@ -513,6 +513,24 @@ all = ["email-validator (>=2.0.0)", "fastapi-cli[standard] (>=0.0.5)", "httpx (>
 standard = ["email-validator (>=2.0.0)", "fastapi-cli[standard] (>=0.0.5)", "httpx (>=0.23.0)", "jinja2 (>=3.1.5)", "python-multipart (>=0.0.18)", "uvicorn[standard] (>=0.12.0)"]
 
 [[package]]
+name = "fastperiod"
+version = "0.2.0"
+description = "Fast multiband period finding for sparse light curves (C core, SIMD, OpenMP), robust to the eclipsing-binary half-period problem"
+optional = false
+python-versions = ">=3.9"
+groups = ["main"]
+markers = "sys_platform == \"linux\" and platform_machine == \"x86_64\""
+files = [
+    {file = "fastperiod-0.2.0-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:8723789747cf82c91ca989a17eb1724cde4a2856c21b779def3b5b8b60d0ab59"},
+]
+
+[package.dependencies]
+numpy = ">=1.22"
+
+[package.extras]
+test = ["pytest"]
+
+[[package]]
 name = "gpimg"
 version = "0.2.0"
 description = "Exact O(n) two-dimensional Gaussian-process fits and images of multi-band light curves"
@@ -1904,4 +1922,4 @@ type = ["pytest-mypy (>=1.0.1) ; platform_python_implementation != \"PyPy\""]
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.11"
-content-hash = "d1de5caaee83589e27c00d506ece9ff0d3fb9bfd56a40e4788fa294701ca8927"
+content-hash = "ade1547ec4ce1d3f6785e8d90939949ec7745b68ce0358e8b070ebf0a6d98257"

@@ -18,6 +18,14 @@ jobs:
       - name: Install dependencies
         run: poetry install --no-interaction
       - name: Run pytest (upstream ALeRCE calls are monkeypatched)
+        # EXPLORER_REQUIRE_FASTPERIOD turns "fastperiod is missing, skip" into
+        # a failure. fastperiod ships a Linux x86-64 wheel only, so the period
+        # search degrades to the in-browser engine wherever it is absent — a
+        # degradation that is correct on a developer's laptop and invisible in
+        # CI, where a runner that quietly moved to ARM would report green while
+        # testing only half the feature.
+        env:
+          EXPLORER_REQUIRE_FASTPERIOD: "1"
         run: poetry run pytest -q
 
   javascript:
@@ -55,6 +63,12 @@ jobs:
         run: npm ci
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
+      # src/static/css/main.css is gitignored (it is a build artifact), so
+      # without this the suite ran with NO stylesheet at all and every
+      # `tw-hidden` element was visible to Playwright — which quietly made
+      # every visibility assertion in the tier meaningless.
+      - name: Build Tailwind CSS
+        run: npm run build:css
       # The app is started by Playwright's webServer with the replay transport
       # pointed at the committed fixtures, so the suite runs fully offline.
       - name: Run Playwright E2E tests

@@ -396,3 +396,45 @@ describe("GP length scale is always in days", () => {
     expect(T.gpLengthScaleDays(null)).toBeNull();
   });
 });
+
+
+describe("ZTF difference flux carries its sign (isdiffpos)", () => {
+  // ZTF's psf_flux comes from magpsf, a magnitude and therefore positive; the
+  // direction of the residual lives in isdiffpos. Plotting the unsigned value
+  // mirrors every dimming epoch about zero — on ZTF17aaansag that was 554 of
+  // 980 detections. LSST flux is already signed with isdiffpos = null.
+  const neg = { flux: 500, e_flux: 10, sci_flux: 900, e_sci_flux: 20,
+                mjd: 59000, isdiffpos: -1 };
+  const pos = { ...neg, isdiffpos: 1 };
+  const lsst = { ...neg, flux: -500, isdiffpos: null };
+
+  test("signedDiffFlux applies isdiffpos", () => {
+    expect(T.signedDiffFlux(neg)).toBe(-500);
+    expect(T.signedDiffFlux(pos)).toBe(500);
+    expect(T.signedDiffFlux(lsst)).toBe(-500);
+    expect(T.signedDiffFlux({ flux: null })).toBe(null);
+  });
+
+  test("Diff × Flux plots a dimming below zero", () => {
+    expect(T.projectPoint(neg, "flux", "diff", null, 0, 0).y).toBe(-500);
+    expect(T.projectPoint(pos, "flux", "diff", null, 0, 0).y).toBe(500);
+  });
+
+  test("error bars straddle the signed value, not the mirrored one", () => {
+    const r = T.projectPoint(neg, "flux", "diff", null, 0, 0);
+    expect(r.yLo).toBe(-510);
+    expect(r.yHi).toBe(-490);
+  });
+
+  test("Diff × Mag keeps |difference flux| — a negative has no AB magnitude", () => {
+    // ZTF's magpsf IS the magnitude of the absolute difference, so this view
+    // shows the size of the residual; signing it would drop the point.
+    const m = T.projectPoint(neg, "mag", "diff", null, 0, 0);
+    expect(m).not.toBeNull();
+    expect(m.y).toBeCloseTo(T.projectPoint(pos, "mag", "diff", null, 0, 0).y, 12);
+  });
+
+  test("science flux is untouched by isdiffpos", () => {
+    expect(T.projectPoint(neg, "flux", "sci", null, 0, 0).y).toBe(900);
+  });
+});

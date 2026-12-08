@@ -20,6 +20,15 @@ uvicorn = { extras = ["standard"], version = "^0.30.6" }
 # Matérn-5/2 time kernel, and `gp.KERNELS` reads the available kernels off
 # `build_info()` — against 0.1.x the Matérn-5/2 menu entry silently disappears.
 gpimg = "^0.2.0"
+# Period search (services/periodogram.py). C core reached through ctypes +
+# OpenMP, like gpimg — but the OPPOSITE packaging case: fastperiod publishes
+# ONLY a manylinux_2_17 x86-64 wheel and no sdist. Nothing builds, so the
+# Dockerfile's deps stage needs no compiler for it; but it cannot install at
+# all off Linux/x86-64, which is what the marker is for. Where it is absent
+# `periodogram.AVAILABLE` goes False and the panel falls back to the
+# in-browser multi-harmonic GLS it used before. poetry.lock must therefore be
+# regenerated on Linux/x86-64.
+fastperiod = { version = "^0.2.0", markers = "sys_platform == 'linux' and platform_machine == 'x86_64'" }
 numpy = "^1.23"
 # Bulk crossmatch (services/xmatch.py): astroquery.xmatch → CDS XMatch for
 # Simbad/SDSS/DESI + VizieR spec-z catalogs; pyvo → NED TAP. astropy comes
